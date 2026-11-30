@@ -5,6 +5,7 @@
 #include "pokemon.h"
 #include "platform/mods/mod_manager.h"
 #include "text.h"
+#include "platform/e621_mod.h"
 
 EWRAM_DATA ALIGNED(4) u8 gDecompressionBuffer[0x4000] = {0};
 
@@ -69,7 +70,20 @@ void DecompressPicFromTable(const struct CompressedSpriteSheet *src, void *buffe
     else
         LZ77UnCompWram(src->data, buffer);
     DuplicateDeoxysTiles(buffer, species);
+
+    if (species > 0 && species < NUM_SPECIES)
+    {
+        if (src == &gMonFrontPicTable[species])
+        {
+            E621Mod_OnLoadMonPic(species, TRUE);
+        }
+        else if (src == &gMonBackPicTable[species])
+        {
+            E621Mod_OnLoadMonPic(species, FALSE);
+        }
+    }
 }
+
 
 void HandleLoadSpecialPokePic(const struct CompressedSpriteSheet *src, void *dest, s32 species, u32 personality)
 {
@@ -111,6 +125,8 @@ void LoadSpecialPokePic(const struct CompressedSpriteSheet *src, void *dest, s32
 
     DuplicateDeoxysTiles(dest, species);
     DrawSpindaSpots(species, personality, dest, isFrontPic);
+
+    E621Mod_OnLoadMonPic(species, isFrontPic);
 }
 
 void Unused_LZDecompressWramIndirect(const void **src, void *dest)
@@ -321,6 +337,18 @@ void DecompressPicFromTable_2(const struct CompressedSpriteSheet *src, void *buf
     else
         LZ77UnCompWram(src->data, buffer);
     DuplicateDeoxysTiles(buffer, species);
+
+    if (species > 0 && species < NUM_SPECIES)
+    {
+        if (src == &gMonFrontPicTable[species])
+        {
+            E621Mod_OnLoadMonPic(species, TRUE);
+        }
+        else if (src == &gMonBackPicTable[species])
+        {
+            E621Mod_OnLoadMonPic(species, FALSE);
+        }
+    }
 }
 
 void LoadSpecialPokePic_2(const struct CompressedSpriteSheet *src, void *dest, s32 species, u32 personality, bool8 isFrontPic) // a copy of LoadSpecialPokePic
@@ -351,6 +379,7 @@ void LoadSpecialPokePic_2(const struct CompressedSpriteSheet *src, void *dest, s
 
     DuplicateDeoxysTiles(dest, species);
     DrawSpindaSpots(species, personality, dest, isFrontPic);
+    E621Mod_OnLoadMonPic(species, isFrontPic);
 }
 
 void HandleLoadSpecialPokePic_2(const struct CompressedSpriteSheet *src, void *dest, s32 species, u32 personality) // a copy of HandleLoadSpecialPokePic
@@ -412,6 +441,8 @@ void LoadSpecialPokePic_DontHandleDeoxys(const struct CompressedSpriteSheet *src
     }
 
     DrawSpindaSpots(species, personality, dest, isFrontPic);
+
+    E621Mod_OnLoadMonPic(species, isFrontPic);
 }
 
 static void DuplicateDeoxysTiles(void *pointer, s32 species)

@@ -35,6 +35,7 @@ bool gVoxelModeEnabled = false;
 #include "gba/flash_internal.h"
 #include "platform/dma.h"
 #include "platform/framedraw.h"
+#include "e621_mod.h"
 
 extern void (*const gIntrTable[])(void);
 
@@ -215,6 +216,7 @@ int main(int argc, char **argv)
     }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
 
+    E621Mod_Init(sdlRenderer);
 
     for (int i = 1; i < 15; i++)
     {
@@ -382,12 +384,13 @@ int main(int argc, char **argv)
 #endif
                     {
                         VDraw(sdlTexture);
+                        E621Mod_Update();
                         if (sdlRenderer) SDL_RenderClear(sdlRenderer);
-#if defined(NATIVE_LINUX) || defined(_WIN32)
+                        #if defined(NATIVE_LINUX) || defined(_WIN32)
                         u8 backgroundOption = Platform_GetBorderBackground();
-                        if (backgroundOption < sBorderBackgroundCount
-                         && sdlBackgroundTextures[backgroundOption] != NULL)
-                            SDL_RenderCopy(sdlRenderer, sdlBackgroundTextures[backgroundOption], NULL, NULL);
+                        SDL_Texture *bgTex = E621Mod_GetBgTexture(backgroundOption);
+                        if (bgTex != NULL)
+                            SDL_RenderCopy(sdlRenderer, bgTex, NULL, NULL);
                         int outputWidth;
                         int outputHeight;
                         SDL_GetRendererOutputSize(sdlRenderer, &outputWidth, &outputHeight);
@@ -409,22 +412,12 @@ int main(int argc, char **argv)
                             gameWidth = gameHeight * 3 / 2;
                         }
                         SDL_Rect gameViewport = {(outputWidth - gameWidth) / 2,
-                                                 (outputHeight - gameHeight) / 2,
-                                                 gameWidth, gameHeight};
-                        SDL_RenderCopy(sdlRenderer, sdlTexture, NULL, &gameViewport);
-                        if (sPlatformSettings[PLATFORM_SETTING_BORDER] && sdlBorderTexture != NULL)
-                        {
-                            SDL_Rect borderSource = {141, 18, 1000, 683};
-                            int innerWidth = gameViewport.w - 2;
-                            int innerHeight = gameViewport.h - 2;
-                            SDL_Rect borderViewport = {
-                                gameViewport.x + 1 - innerWidth * 19 / 961,
-                                gameViewport.y + 1 - innerHeight * 20 / 643,
-                                innerWidth * 1000 / 961,
-                                innerHeight * 683 / 643
-                            };
-                            SDL_RenderCopy(sdlRenderer, sdlBorderTexture, &borderSource, &borderViewport);
-                        }
+                            (outputHeight - gameHeight) / 2,
+                            gameWidth, gameHeight};
+                            SDL_RenderCopy(sdlRenderer, sdlTexture, NULL, &gameViewport);
+                            E621Mod_RenderActiveSprites(sdlRenderer, &gameViewport);
+                            if (sPlatformSettings[PLATFORM_SETTING_BORDER])
+                                E621Mod_RenderDynamicBorder(sdlRenderer, &gameViewport);
 #else
                         if (sdlRenderer) SDL_RenderCopy(sdlRenderer, sdlTexture, NULL, NULL);
 #endif
@@ -484,7 +477,7 @@ int main(int argc, char **argv)
         SDL_DestroyTexture(sdlBackgroundTextures[i]);
     SDL_DestroyTexture(sdlBorderTexture);
 #endif
-
+    E621Mod_Shutdown();
 #ifdef NATIVE_LINUX
     IMG_Quit();
     if (gVoxelModeEnabled) {
@@ -541,7 +534,7 @@ static void ReadConfigFile(void)
         return;
     while (fgets(line, sizeof(line), configFile) != NULL)
     {
-        if (sscanf(line, "borderBackground=%u", &value) == 1 && value < 16)
+        if (sscanf(line, "borderBackground=%u", &value) == 1 && value < E621_MAX_BG_COUNT)
         {
             sBorderBackground = value;
             sHasBorderBackgroundConfig = true;
@@ -650,7 +643,7 @@ void Platform_QueueAudio(float *audioBuffer, s32 samplesPerFrame)
 
 u8 Platform_GetBorderBackgroundCount(void)
 {
-    return sBorderBackgroundCount + 1;
+    return E621Mod_GetBgCount() + 1;
 }
 
 u8 Platform_GetBorderBackground(void)
@@ -661,7 +654,7 @@ u8 Platform_GetBorderBackground(void)
     {
         u8 legacySelection = gSaveBlock2Ptr->optionsBorderBackground;
         if (legacySelection == 1)
-            return sBorderBackgroundCount;
+            return E621Mod_GetBgCount();
         if (legacySelection >= 2)
             return legacySelection - 1;
     }
@@ -1094,6 +1087,12 @@ void ProcessEvents(void)
             HANDLE_KEYDOWN(DPAD_DOWN)
             HANDLE_KEYDOWN(DPAD_LEFT)
             HANDLE_KEYDOWN(DPAD_RIGHT)
+            case SDLK_F5:
+                E621Mod_RefreshBackgrounds();
+                break;
+            case SDLK_F6:
+                E621Mod_RerollActiveSprites();
+                break;
 #ifdef NATIVE_LINUX
             case SDLK_F7:
                 if (gVoxelModeEnabled) {

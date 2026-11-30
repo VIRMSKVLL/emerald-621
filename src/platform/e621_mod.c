@@ -1,0 +1,845 @@
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_image.h>
+#include <curl/curl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdbool.h>
+
+#include "e621_mod.h"
+#include "mods/cJSON.h"
+#include "text_window.h"
+#include "main.h"
+#include "battle.h"
+#include "data.h"
+#include "constants/species.h"
+#include "sprite.h"
+#include "palette.h"
+#include "gba/io_reg.h"
+
+
+
+// ---------------------------------------------------------------------------
+// Configuration (Auto-created as e621_config.txt on first run)
+// ---------------------------------------------------------------------------
+static char sBgTags[256] = "pokemon+widescreen+-comic+rating:e+score:>30";
+static char sSpriteTags[256] = "solo+-comic+rating:e+score:>30";
+
+static void LoadOrCreateConfig(void)
+{
+    FILE *f = fopen("e621_config.txt", "r");
+    if (!f)
+    {
+        f = fopen("e621_config.txt", "w");
+        if (f)
+        {
+            fprintf(f, "# e621 Tag Configuration (use + instead of spaces)\n");
+            fprintf(f, "bg_tags=%s\n", sBgTags);
+            fprintf(f, "sprite_tags=%s\n", sSpriteTags);
+            fclose(f);
+        }
+        return;
+    }
+
+    char line[512];
+    while (fgets(line, sizeof(line), f))
+    {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        line[strcspn(line, "\r\n")] = 0;
+        if (strncmp(line, "bg_tags=", 8) == 0)
+            snprintf(sBgTags, sizeof(sBgTags), "%s", line + 8);
+        else if (strncmp(line, "sprite_tags=", 12) == 0)
+            snprintf(sSpriteTags, sizeof(sSpriteTags), "%s", line + 12);
+    }
+    fclose(f);
+}
+
+// ---------------------------------------------------------------------------
+// libcurl Memory Buffer Helpers
+// ---------------------------------------------------------------------------
+struct MemBuffer {
+    unsigned char *data;
+    size_t size;
+};
+
+static size_t WriteMemCallback(void *contents, size_t size, size_t nmemb, void *userp)
+{
+    size_t realsize = size * nmemb;
+    struct MemBuffer *mem = (struct MemBuffer *)userp;
+    unsigned char *ptr = realloc(mem->data, mem->size + realsize + 1);
+    if (!ptr) return 0;
+    mem->data = ptr;
+    memcpy(&(mem->data[mem->size]), contents, realsize);
+    mem->size += realsize;
+    mem->data[mem->size] = 0;
+    return realsize;
+}
+
+static SDL_mutex *sCurlMutex = NULL;
+static CURL *sSharedCurl = NULL;
+
+static bool DownloadUrlToMemory(const char *url, struct MemBuffer *out)
+{
+    if (!url || !sCurlMutex) return false;
+
+    SDL_LockMutex(sCurlMutex);
+    if (!sSharedCurl)
+        sSharedCurl = curl_easy_init();
+    if (!sSharedCurl)
+    {
+        SDL_UnlockMutex(sCurlMutex);
+        return false;
+    }
+
+    curl_easy_reset(sSharedCurl);
+    out->data = malloc(1);
+    out->size = 0;
+
+    curl_easy_setopt(sSharedCurl, CURLOPT_URL, url);
+    curl_easy_setopt(sSharedCurl, CURLOPT_USERAGENT, "PokeEmeraldHDMod/1.0 (by local_dev)");
+    curl_easy_setopt(sSharedCurl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(sSharedCurl, CURLOPT_WRITEFUNCTION, WriteMemCallback);
+    curl_easy_setopt(sSharedCurl, CURLOPT_WRITEDATA, (void *)out);
+    curl_easy_setopt(sSharedCurl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(sSharedCurl, CURLOPT_TIMEOUT, 15L);
+
+    CURLcode res = curl_easy_perform(sSharedCurl);
+    long httpCode = 0;
+    curl_easy_getinfo(sSharedCurl, CURLINFO_RESPONSE_CODE, &httpCode);
+    SDL_UnlockMutex(sCurlMutex);
+
+    if (res != CURLE_OK || httpCode != 200 || out->size == 0)
+    {
+        free(out->data);
+        out->data = NULL;
+        out->size = 0;
+        return false;
+    }
+    return true;
+}
+
+
+
+// Flood-fill background cutout seeded from the top-left pixel (0,0)
+// Only removes connected background pixels from the borders so white eyes/markings inside the character stay intact!
+static void ApplyTopLeftBgCutout(SDL_Surface *rgbaSurf)
+{
+    if (!rgbaSurf || rgbaSurf->w <= 0 || rgbaSurf->h <= 0) return;
+
+    int w = rgbaSurf->w;
+    int h = rgbaSurf->h;
+    Uint32 *pixels = (Uint32 *)rgbaSurf->pixels;
+    int pitchPixels = rgbaSurf->pitch / 4;
+
+    Uint8 keyR, keyG, keyB, keyA;
+    SDL_GetRGBA(pixels[0], rgbaSurf->format, &keyR, &keyG, &keyB, &keyA);
+
+    if (keyA < 128) return;
+
+    Uint8 *visited = calloc((size_t)w * (size_t)h, 1);
+    int *queue = malloc((size_t)w * (size_t)h * sizeof(int));
+    if (!visited || !queue)
+    {
+        free(visited);
+        free(queue);
+        return;
+    }
+
+    int head = 0, tail = 0;
+    const int tolerance = 28;
+
+    for (int x = 0; x < w; x++)
+    {
+        int topIdx = x;
+        int botIdx = (h - 1) * w + x;
+        if (!visited[topIdx]) { visited[topIdx] = 1; queue[tail++] = topIdx; }
+        if (!visited[botIdx]) { visited[botIdx] = 1; queue[tail++] = botIdx; }
+    }
+    for (int y = 0; y < h; y++)
+    {
+        int leftIdx = y * w;
+        int rightIdx = y * w + (w - 1);
+        if (!visited[leftIdx])  { visited[leftIdx] = 1;  queue[tail++] = leftIdx; }
+        if (!visited[rightIdx]) { visited[rightIdx] = 1; queue[tail++] = rightIdx; }
+    }
+
+    while (head < tail)
+    {
+        int idx = queue[head++];
+        int x = idx % w;
+        int y = idx / w;
+
+        Uint32 px = pixels[y * pitchPixels + x];
+        Uint8 r, g, b, a;
+        SDL_GetRGBA(px, rgbaSurf->format, &r, &g, &b, &a);
+
+        int dr = (int)r - (int)keyR;
+        int dg = (int)g - (int)keyG;
+        int db = (int)b - (int)keyB;
+        if (abs(dr) <= tolerance && abs(dg) <= tolerance && abs(db) <= tolerance)
+        {
+            pixels[y * pitchPixels + x] = SDL_MapRGBA(rgbaSurf->format, r, g, b, 0);
+
+            if (x > 0     && !visited[idx - 1]) { visited[idx - 1] = 1; queue[tail++] = idx - 1; }
+            if (x < w - 1 && !visited[idx + 1]) { visited[idx + 1] = 1; queue[tail++] = idx + 1; }
+            if (y > 0     && !visited[idx - w]) { visited[idx - w] = 1; queue[tail++] = idx - w; }
+            if (y < h - 1 && !visited[idx + w]) { visited[idx + w] = 1; queue[tail++] = idx + w; }
+        }
+    }
+
+    free(visited);
+    free(queue);
+}
+
+static SDL_Texture *CreateTextureFromMem(SDL_Renderer *renderer, struct MemBuffer *buf, bool applyCutout)
+{
+    if (!buf->data || buf->size == 0) return NULL;
+    SDL_RWops *rw = SDL_RWFromConstMem(buf->data, (int)buf->size);
+    if (!rw) return NULL;
+    SDL_Surface *surf = IMG_Load_RW(rw, 1);
+    if (!surf)
+    {
+        printf("[e621] IMG_Load_RW failed: %s\n", IMG_GetError());
+        return NULL;
+    }
+
+    if (applyCutout)
+    {
+        SDL_Surface *rgbaSurf = SDL_ConvertSurfaceFormat(surf, SDL_PIXELFORMAT_ARGB8888, 0);
+        SDL_FreeSurface(surf);
+        if (!rgbaSurf) return NULL;
+        ApplyTopLeftBgCutout(rgbaSurf);
+        surf = rgbaSurf;
+    }
+
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, surf);
+    SDL_FreeSurface(surf);
+    if (tex)
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    return tex;
+}
+
+
+// ---------------------------------------------------------------------------
+// Feature 1: Random e621 Background Pool (32 Wallpapers)
+// ---------------------------------------------------------------------------
+static SDL_Texture *sBgTextures[E621_MAX_BG_COUNT];
+static struct MemBuffer sPendingBgBuffers[E621_MAX_BG_COUNT];
+static volatile bool sPendingBgReady[E621_MAX_BG_COUNT];
+static SDL_mutex *sBgMutex = NULL;
+static volatile bool sBgFetching = false;
+static int sBgLoadedCount = 0;
+
+static int BgFetchThread(void *data)
+{
+    (void)data;
+    char apiUrl[640];
+    snprintf(apiUrl, sizeof(apiUrl),
+             "https://" "e621.net" "/posts.json?tags=%s+-webm+-swf+-gif+order:random&limit=%d",
+             sBgTags, E621_MAX_BG_COUNT);
+    printf("[e621] Fetching backgrounds: %s\n", apiUrl);
+
+    struct MemBuffer jsonBuf = {0};
+    if (!DownloadUrlToMemory(apiUrl, &jsonBuf))
+    {
+        sBgFetching = false;
+        return 0;
+    }
+
+    cJSON *root = cJSON_Parse((const char *)jsonBuf.data);
+    free(jsonBuf.data);
+    if (!root)
+    {
+        sBgFetching = false;
+        return 0;
+    }
+
+    cJSON *posts = cJSON_IsArray(root) ? root : cJSON_GetObjectItem(root, "posts");
+    int count = cJSON_GetArraySize(posts);
+    printf("[e621] Parsed %d background posts\n", count);
+    if (count > E621_MAX_BG_COUNT) count = E621_MAX_BG_COUNT;
+
+    for (int i = 0; i < count; i++)
+    {
+        cJSON *post = cJSON_GetArrayItem(posts, i);
+        if (!post) continue;
+
+        cJSON *files  = cJSON_GetObjectItem(post, "files");
+        cJSON *sample = files ? cJSON_GetObjectItem(files, "sample") : NULL;
+        cJSON *orig   = files ? cJSON_GetObjectItem(files, "original") : NULL;
+        cJSON *sUrl   = sample ? cJSON_GetObjectItem(sample, "url") : NULL;
+        cJSON *oUrl   = orig ? cJSON_GetObjectItem(orig, "url") : NULL;
+        cJSON *urlItem = (sUrl && cJSON_IsString(sUrl) && sUrl->valuestring) ? sUrl : oUrl;
+
+        if (!urlItem || !cJSON_IsString(urlItem) || !urlItem->valuestring)
+            continue;
+
+
+        struct MemBuffer imgBuf = {0};
+        if (DownloadUrlToMemory(urlItem->valuestring, &imgBuf))
+        {
+            SDL_LockMutex(sBgMutex);
+            if (sPendingBgBuffers[i].data) free(sPendingBgBuffers[i].data);
+            sPendingBgBuffers[i] = imgBuf;
+            sPendingBgReady[i] = true;
+            SDL_UnlockMutex(sBgMutex);
+        }
+        SDL_Delay(550); // Respect e621 2 req/sec rate limit
+    }
+
+    cJSON_Delete(root);
+    sBgFetching = false;
+    return 0;
+}
+
+void E621Mod_RefreshBackgrounds(void)
+{
+    if (sBgFetching) return;
+    sBgFetching = true;
+    SDL_Thread *t = SDL_CreateThread(BgFetchThread, "E621BgFetch", NULL);
+    if (t) SDL_DetachThread(t);
+    else sBgFetching = false;
+}
+
+int E621Mod_GetBgCount(void)
+{
+    return E621_MAX_BG_COUNT;
+}
+
+SDL_Texture *E621Mod_GetBgTexture(int index)
+{
+    if (index < 0 || index >= E621_MAX_BG_COUNT) return NULL;
+    return sBgTextures[index];
+}
+
+
+// ---------------------------------------------------------------------------
+// Feature 2: Dynamic In-Game Window Frame Border
+// ---------------------------------------------------------------------------
+static SDL_Texture *sFrameAtlas = NULL;
+static u8 sCachedFrameType = 255;
+
+static u32 GbaColorToArgb(u16 c)
+{
+    u8 r = ((c & 0x1F) * 255) / 31;
+    u8 g = (((c >> 5) & 0x1F) * 255) / 31;
+    u8 b = (((c >> 10) & 0x1F) * 255) / 31;
+    return (0xFFu << 24) | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+}
+
+static void RebuildWindowFrameAtlas(SDL_Renderer *renderer, u8 frameType)
+{
+    const struct TilesPal *tp = GetWindowFrameTilesPal(frameType);
+    if (!tp || !tp->tiles || !tp->pal) return;
+
+    // 9 tiles of 8x8 pixels arranged as a 24x24 3x3 grid
+    u32 pixels[24 * 24];
+    const u8 *tiles = (const u8 *)tp->tiles;
+    const u16 *pal = tp->pal;
+
+    for (int tileIdx = 0; tileIdx < 9; tileIdx++)
+    {
+        int gridX = (tileIdx % 3) * 8;
+        int gridY = (tileIdx / 3) * 8;
+        const u8 *tileData = tiles + (tileIdx * 32);
+
+        for (int y = 0; y < 8; y++)
+        {
+            for (int x = 0; x < 4; x++)
+            {
+                u8 byte = tileData[y * 4 + x];
+                u8 lo = byte & 0x0F;
+                u8 hi = (byte >> 4) & 0x0F;
+                pixels[(gridY + y) * 24 + (gridX + x * 2)]     = GbaColorToArgb(pal[lo]);
+                pixels[(gridY + y) * 24 + (gridX + x * 2 + 1)] = GbaColorToArgb(pal[hi]);
+            }
+        }
+    }
+
+    if (sFrameAtlas) SDL_DestroyTexture(sFrameAtlas);
+    sFrameAtlas = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                    SDL_TEXTUREACCESS_STATIC, 24, 24);
+    if (sFrameAtlas)
+    {
+        SDL_SetTextureScaleMode(sFrameAtlas, SDL_ScaleModeNearest);
+        SDL_UpdateTexture(sFrameAtlas, NULL, pixels, 24 * sizeof(u32));
+    }
+    sCachedFrameType = frameType;
+}
+
+void E621Mod_RenderDynamicBorder(SDL_Renderer *renderer, const SDL_Rect *vp)
+{
+    if (!renderer || !vp || !gSaveBlock2Ptr) return;
+
+    u8 frameType = gSaveBlock2Ptr->optionsWindowFrameType;
+    if (frameType != sCachedFrameType || sFrameAtlas == NULL)
+        RebuildWindowFrameAtlas(renderer, frameType);
+
+    if (!sFrameAtlas) return;
+
+    // Tile size scaled cleanly to GBA pixel size (8px GBA tile)
+    int tileSize = (vp->w / 240) * 8;
+    if (tileSize < 8) tileSize = 16;
+
+    SDL_Rect srcTL = {0,  0, 8, 8}, srcT = {8,  0, 8, 8}, srcTR = {16,  0, 8, 8};
+    SDL_Rect srcL  = {0,  8, 8, 8},                      srcR  = {16,  8, 8, 8};
+    SDL_Rect srcBL = {0, 16, 8, 8}, srcB = {8, 16, 8, 8}, srcBR = {16, 16, 8, 8};
+
+    int leftX   = vp->x - tileSize;
+    int rightX  = vp->x + vp->w;
+    int topY    = vp->y - tileSize;
+    int bottomY = vp->y + vp->h;
+
+    // 4 Corners
+    SDL_Rect dstTL = {leftX,  topY,    tileSize, tileSize};
+    SDL_Rect dstTR = {rightX, topY,    tileSize, tileSize};
+    SDL_Rect dstBL = {leftX,  bottomY, tileSize, tileSize};
+    SDL_Rect dstBR = {rightX, bottomY, tileSize, tileSize};
+    SDL_RenderCopy(renderer, sFrameAtlas, &srcTL, &dstTL);
+    SDL_RenderCopy(renderer, sFrameAtlas, &srcTR, &dstTR);
+    SDL_RenderCopy(renderer, sFrameAtlas, &srcBL, &dstBL);
+    SDL_RenderCopy(renderer, sFrameAtlas, &srcBR, &dstBR);
+
+    // Top & Bottom tiled edges
+    for (int x = vp->x; x < rightX; x += tileSize)
+    {
+        int w = (x + tileSize > rightX) ? (rightX - x) : tileSize;
+        SDL_Rect dstTop = {x, topY, w, tileSize};
+        SDL_Rect dstBot = {x, bottomY, w, tileSize};
+        SDL_RenderCopy(renderer, sFrameAtlas, &srcT, &dstTop);
+        SDL_RenderCopy(renderer, sFrameAtlas, &srcB, &dstBot);
+    }
+
+    // Left & Right tiled edges
+    for (int y = vp->y; y < bottomY; y += tileSize)
+    {
+        int h = (y + tileSize > bottomY) ? (bottomY - y) : tileSize;
+        SDL_Rect dstLeft  = {leftX, y, tileSize, h};
+        SDL_Rect dstRight = {rightX, y, tileSize, h};
+        SDL_RenderCopy(renderer, sFrameAtlas, &srcL, &dstLeft);
+        SDL_RenderCopy(renderer, sFrameAtlas, &srcR, &dstRight);
+    }
+}
+// ---------------------------------------------------------------------------
+// Feature 3: HD e621 Pokémon Battle/Summary/Party Sprite Replacer
+// ---------------------------------------------------------------------------
+#define MAX_SPRITE_SLOTS 4
+// Slot 0: Enemy Front, Slot 1: Player Back, Slot 2: Secondary/Double, Slot 3: Summary/UI Mon
+struct MonSpriteSlot {
+    s32 species;
+    bool8 isFront;
+    bool8 active;
+    bool8 fetching;
+    SDL_Texture *texture;
+    int texW;
+    int texH;
+    struct MemBuffer pendingImg;
+    bool8 pendingReady;
+    u32 lastSeenFrame;
+};
+static struct MonSpriteSlot sSlots[MAX_SPRITE_SLOTS];
+static SDL_mutex *sSpriteMutex = NULL;
+static u32 sFrameCounter = 0;
+// Convert GBA uppercase species name (using GBA charmap) to e621 tag
+static void GetSpeciesE621Tag(s32 species, char *out, size_t outSize)
+{
+    if (species <= 0 || species >= NUM_SPECIES)
+    {
+        snprintf(out, outSize, "pokemon");
+        return;
+    }
+    // Convert GBA encoded string in gSpeciesNames[species] to ASCII
+    const u8 *src = gSpeciesNames[species];
+    size_t j = 0;
+    for (size_t i = 0; i < POKEMON_NAME_LENGTH && src[i] != 0xFF && j + 1 < outSize; i++)
+    {
+        u8 c = src[i];
+        if (c >= 0xBB && c <= 0xD4)      out[j++] = 'a' + (c - 0xBB); // A-Z -> a-z
+        else if (c >= 0xD5 && c <= 0xEE) out[j++] = 'a' + (c - 0xD5); // a-z
+        else if (c >= 0xA1 && c <= 0xAA) out[j++] = '0' + (c - 0xA1); // 0-9
+        else if (c == 0x00)              out[j++] = '_';              // Space -> _
+        else if (c == 0xAE)              out[j++] = '-';              // Dash
+        else if (c == 0xAD)              out[j++] = '.';              // Period (Mr. Mime)
+        else if (c == 0xB4)              out[j++] = '\'';             // Apostrophe (Farfetch'd)
+    }
+    out[j] = '\0';
+    if (j == 0) snprintf(out, outSize, "pokemon");
+}
+struct SpriteFetchJob {
+    int slotIdx;
+    s32 species;
+    bool8 isFront;
+};
+static int SpriteFetchThread(void *arg)
+{
+    struct SpriteFetchJob *job = (struct SpriteFetchJob *)arg;
+    char tagName[64];
+    GetSpeciesE621Tag(job->species, tagName, sizeof(tagName));
+    char apiUrl[640];
+    snprintf(apiUrl, sizeof(apiUrl),
+             "https://" "e621.net" "/posts.json?tags=%s+%s+-webm+-swf+-gif+order:random&limit=1",
+             tagName, sSpriteTags);
+    printf("[e621] Fetching sprite: %s\n", apiUrl);
+    struct MemBuffer jsonBuf = {0};
+    if (DownloadUrlToMemory(apiUrl, &jsonBuf))
+    {
+        cJSON *root = cJSON_Parse((const char *)jsonBuf.data);
+        free(jsonBuf.data);
+        if (root)
+        {
+            cJSON *posts = cJSON_IsArray(root) ? root : cJSON_GetObjectItem(root, "posts");
+            if (cJSON_GetArraySize(posts) > 0)
+            {
+                cJSON *post = cJSON_GetArrayItem(posts, 0);
+                cJSON *files = cJSON_GetObjectItem(post, "files");
+                cJSON *sample = files ? cJSON_GetObjectItem(files, "sample") : NULL;
+                cJSON *orig   = files ? cJSON_GetObjectItem(files, "original") : NULL;
+                cJSON *urlItem = (sample && cJSON_IsString(cJSON_GetObjectItem(sample, "url")))
+                ? cJSON_GetObjectItem(sample, "url")
+                : (orig ? cJSON_GetObjectItem(orig, "url") : NULL);
+                if (urlItem && cJSON_IsString(urlItem) && urlItem->valuestring)
+                {
+                    printf("[e621] Downloading sprite image: %s\n", urlItem->valuestring);
+                    struct MemBuffer imgBuf = {0};
+                    if (DownloadUrlToMemory(urlItem->valuestring, &imgBuf))
+                    {
+                        SDL_LockMutex(sSpriteMutex);
+                        if (sSlots[job->slotIdx].species == job->species)
+                        {
+                            if (sSlots[job->slotIdx].pendingImg.data)
+                                free(sSlots[job->slotIdx].pendingImg.data);
+                            sSlots[job->slotIdx].pendingImg = imgBuf;
+                            sSlots[job->slotIdx].pendingReady = TRUE;
+                        }
+                        else
+                        {
+                            free(imgBuf.data);
+                        }
+                        SDL_UnlockMutex(sSpriteMutex);
+                    }
+                }
+            }
+            cJSON_Delete(root);
+        }
+    }
+    SDL_LockMutex(sSpriteMutex);
+    sSlots[job->slotIdx].fetching = FALSE;
+    SDL_UnlockMutex(sSpriteMutex);
+    free(job);
+    return 0;
+}
+static void TriggerSlotFetch(int slotIdx, s32 species, bool8 isFront)
+{
+    SDL_LockMutex(sSpriteMutex);
+    if (sSlots[slotIdx].species != species)
+    {
+        if (sSlots[slotIdx].texture)
+        {
+            SDL_DestroyTexture(sSlots[slotIdx].texture);
+            sSlots[slotIdx].texture = NULL;
+        }
+        sSlots[slotIdx].pendingReady = FALSE;
+    }
+    sSlots[slotIdx].species = species;
+    sSlots[slotIdx].isFront = isFront;
+    sSlots[slotIdx].active = TRUE;
+    sSlots[slotIdx].fetching = TRUE;
+    sSlots[slotIdx].lastSeenFrame = sFrameCounter;
+    SDL_UnlockMutex(sSpriteMutex);
+    struct SpriteFetchJob *job = malloc(sizeof(struct SpriteFetchJob));
+    if (job)
+    {
+        job->slotIdx = slotIdx;
+        job->species = species;
+        job->isFront = isFront;
+        SDL_Thread *t = SDL_CreateThread(SpriteFetchThread, "E621SpriteFetch", job);
+        if (t) SDL_DetachThread(t);
+        else { free(job); sSlots[slotIdx].fetching = FALSE; }
+    }
+}
+void E621Mod_OnLoadMonPic(s32 species, bool8 isFrontPic)
+{
+    if (species <= 0 || species >= NUM_SPECIES) return;
+    int slotIdx;
+    if (gMain.inBattle)
+        slotIdx = isFrontPic ? 0 : 1; // 0 = Enemy Front, 1 = Player Back
+        else
+            slotIdx = 3; // Summary screen / Egg / Contest / UI preview
+            // Reuse existing texture if same species is still loaded
+            if (sSlots[slotIdx].species == species && sSlots[slotIdx].isFront == isFrontPic && sSlots[slotIdx].texture != NULL)
+            {
+                sSlots[slotIdx].active = TRUE;
+                sSlots[slotIdx].lastSeenFrame = sFrameCounter;
+                return;
+            }
+            TriggerSlotFetch(slotIdx, species, isFrontPic);
+}
+void E621Mod_RerollActiveSprites(void)
+{
+    for (int i = 0; i < MAX_SPRITE_SLOTS; i++)
+    {
+        if (sSlots[i].active && sSlots[i].species > 0)
+            TriggerSlotFetch(i, sSlots[i].species, sSlots[i].isFront);
+    }
+}
+
+static bool8 sHiddenByMod[MAX_SPRITES];
+
+static void HideVanillaGbaSpriteNonDestructive(struct Sprite *spr)
+{
+    // Maximum step size (0x7FFF) shrinks the GBA sprite to <1 pixel (invisible)
+    // without touching spr->invisible (which the base game uses for Pokeball state)
+    gOamMatrices[31].a = 0x7FFF;
+    gOamMatrices[31].b = 0;
+    gOamMatrices[31].c = 0;
+    gOamMatrices[31].d = 0x7FFF;
+    spr->oam.affineMode = ST_OAM_AFFINE_NORMAL;
+    spr->oam.matrixNum = 31;
+}
+
+
+
+static bool8 IsVanillaSpriteVisible(const struct Sprite *spr)
+{
+    if (!spr || !spr->inUse || spr->invisible)
+        return FALSE;
+
+    // Wait while Pokeball release animation is scaling the mon out
+    if (!gMain.inBattle && spr->oam.affineMode != ST_OAM_AFFINE_OFF && spr->oam.matrixNum != 31)
+        return FALSE;
+
+    return TRUE;
+}
+
+static void DrawTextureBottomCenterFitBox(SDL_Renderer *renderer, SDL_Texture *tex, int texW, int texH, SDL_Rect box)
+{
+    if (!tex || texW <= 0 || texH <= 0) return;
+    float scaleX = (float)box.w / (float)texW;
+    float scaleY = (float)box.h / (float)texH;
+    float scale = (scaleX < scaleY) ? scaleX : scaleY;
+
+    SDL_Rect dst;
+    dst.w = (int)(texW * scale);
+    dst.h = (int)(texH * scale);
+    dst.x = box.x + (box.w - dst.w) / 2;
+    dst.y = box.y + (box.h - dst.h); // Bottom of HD image aligns with bottom of box
+    SDL_RenderCopy(renderer, tex, NULL, &dst);
+}
+
+static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
+                                 SDL_Texture *tex, int texW, int texH,
+                                 int gbaCenterX, int gbaCenterY, int boxGbaSize,
+                                 const struct Sprite *spr)
+{
+    if (!tex || texW <= 0 || texH <= 0) return;
+
+    // 1. Live opacity from GBA screen fade (gPaletteFade.y: 0..16)
+    int alpha = 255;
+    if (gPaletteFade.active)
+    {
+        alpha = (255 * (16 - gPaletteFade.y)) / 16;
+        if (alpha < 0) alpha = 0;
+    }
+
+    // 2. Hardware semi-transparency (Pokeball flash, fainting, Double Team)
+    if (spr != NULL && spr->oam.objMode == ST_OAM_OBJ_BLEND)
+    {
+        int eva = REG_BLDALPHA & 0x1F;
+        if (eva > 16) eva = 16;
+        alpha = (alpha * eva) / 16;
+    }
+
+    // 3. Hardware Window clipping (WIN0 / WIN1)
+    u16 dispcnt = REG_DISPCNT;
+    if ((dispcnt & DISPCNT_OBJWIN_ON) == 0 && (dispcnt & (DISPCNT_WIN0_ON | DISPCNT_WIN1_ON)))
+    {
+        u16 winout = REG_WINOUT;
+        if ((winout & (1 << 4)) == 0)
+        {
+            bool inWindow = false;
+            if (dispcnt & DISPCNT_WIN0_ON)
+            {
+                int x1 = (REG_WIN0H >> 8) & 0xFF, x2 = REG_WIN0H & 0xFF;
+                int y1 = (REG_WIN0V >> 8) & 0xFF, y2 = REG_WIN0V & 0xFF;
+                if (gbaCenterX >= x1 && gbaCenterX <= x2 && gbaCenterY >= y1 && gbaCenterY <= y2)
+                    inWindow = true;
+            }
+            if (!inWindow && (dispcnt & DISPCNT_WIN1_ON))
+            {
+                int x1 = (REG_WIN1H >> 8) & 0xFF, x2 = REG_WIN1H & 0xFF;
+                int y1 = (REG_WIN1V >> 8) & 0xFF, y2 = REG_WIN1V & 0xFF;
+                if (gbaCenterX >= x1 && gbaCenterX <= x2 && gbaCenterY >= y1 && gbaCenterY <= y2)
+                    inWindow = true;
+            }
+            if (!inWindow)
+                return;
+        }
+    }
+
+    if (alpha <= 0) return;
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureAlphaMod(tex, (Uint8)alpha);
+
+    float sx = (float)vp->w / 240.0f;
+    float sy = (float)vp->h / 160.0f;
+
+    int boxW = (int)(boxGbaSize * sx);
+    int boxH = (int)(boxGbaSize * sy);
+    int centerX = vp->x + (int)(gbaCenterX * sx);
+    // GBA 64x64 sprite bottom edge is at gbaCenterY + 32
+    int bottomY = vp->y + (int)((gbaCenterY + 32) * sy);
+
+    SDL_Rect box = { centerX - boxW / 2, bottomY - boxH, boxW, boxH };
+    DrawTextureBottomCenterFitBox(renderer, tex, texW, texH, box);
+}
+
+
+
+void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
+{
+    if (!renderer || !vp) return;
+    sFrameCounter++;
+
+    if (gMain.inBattle)
+    {
+        sSlots[3].active = FALSE;
+
+        // Slot 0: Enemy Front Sprite
+        u8 enemySprId = gBattlerSpriteIds[B_POSITION_OPPONENT_LEFT];
+        if (sSlots[0].active && sSlots[0].texture != NULL && enemySprId < MAX_SPRITES)
+        {
+            struct Sprite *spr = &gSprites[enemySprId];
+            if (IsVanillaSpriteVisible(spr))
+            {
+                HideVanillaGbaSpriteNonDestructive(spr);
+                DrawCenteredAtGbaPos(renderer, vp, sSlots[0].texture,
+                                     sSlots[0].texW, sSlots[0].texH,
+                                     spr->x + spr->x2, spr->y + spr->y2, 84, spr);
+            }
+        }
+
+        // Slot 1: Player Back Sprite
+        u8 playerSprId = gBattlerSpriteIds[B_POSITION_PLAYER_LEFT];
+        if (sSlots[1].active && sSlots[1].texture != NULL && playerSprId < MAX_SPRITES)
+        {
+            struct Sprite *spr = &gSprites[playerSprId];
+            if (IsVanillaSpriteVisible(spr))
+            {
+                HideVanillaGbaSpriteNonDestructive(spr);
+                DrawCenteredAtGbaPos(renderer, vp, sSlots[1].texture,
+                                     sSlots[1].texW, sSlots[1].texH,
+                                     spr->x + spr->x2, spr->y + spr->y2, 84, spr);
+            }
+        }
+    }
+    else
+    {
+        sSlots[0].active = FALSE;
+        sSlots[1].active = FALSE;
+
+        // Slot 3: Intro / Summary Screen / Egg Hatch / UI Preview
+        if (sSlots[3].active && sSlots[3].texture != NULL)
+        {
+            s16 monX, monY;
+            const struct Sprite *uiSpr = NULL;
+            if (E621Mod_GetActiveMonUiPos(sSlots[3].species, &monX, &monY, &uiSpr) && uiSpr != NULL)
+            {
+                u8 uiSprId = (u8)(uiSpr - gSprites);
+                struct Sprite *spr = &gSprites[uiSprId];
+                if (IsVanillaSpriteVisible(spr))
+                {
+                    HideVanillaGbaSpriteNonDestructive(spr);
+                    DrawCenteredAtGbaPos(renderer, vp, sSlots[3].texture,
+                                         sSlots[3].texW, sSlots[3].texH,
+                                         monX, monY, 80, spr);
+                }
+            }
+        }
+    }
+}
+
+void E621Mod_ClearUiSprite(void)
+{
+    sSlots[3].active = FALSE;
+}
+
+
+// ---------------------------------------------------------------------------
+// Module Lifecycle & Main-Thread Texture Upload
+// ---------------------------------------------------------------------------
+static SDL_Renderer *sRenderer = NULL;
+
+void E621Mod_Init(SDL_Renderer *renderer)
+{
+    sRenderer = renderer;
+    curl_global_init(CURL_GLOBAL_ALL);
+    IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG | IMG_INIT_WEBP);
+    sCurlMutex = SDL_CreateMutex();
+    sBgMutex = SDL_CreateMutex();
+    sSpriteMutex = SDL_CreateMutex();
+    LoadOrCreateConfig();
+    E621Mod_RefreshBackgrounds();
+}
+
+void E621Mod_Update(void)
+{
+    if (!sRenderer) return;
+
+    // 1. Upload any newly downloaded background wallpapers (no cutout)
+    SDL_LockMutex(sBgMutex);
+    for (int i = 0; i < E621_MAX_BG_COUNT; i++)
+    {
+        if (sPendingBgReady[i])
+        {
+            SDL_Texture *tex = CreateTextureFromMem(sRenderer, &sPendingBgBuffers[i], false);
+            free(sPendingBgBuffers[i].data);
+            sPendingBgBuffers[i].data = NULL;
+            sPendingBgBuffers[i].size = 0;
+            sPendingBgReady[i] = false;
+            if (tex)
+            {
+                printf("[e621] Uploaded BG texture %d!\n", i);
+                if (sBgTextures[i]) SDL_DestroyTexture(sBgTextures[i]);
+                sBgTextures[i] = tex;
+                if (i + 1 > sBgLoadedCount) sBgLoadedCount = i + 1;
+            }
+        }
+    }
+    SDL_UnlockMutex(sBgMutex);
+
+    // 2. Upload any newly downloaded Pokémon sprites (with top-left cutout)
+    SDL_LockMutex(sSpriteMutex);
+    for (int i = 0; i < MAX_SPRITE_SLOTS; i++)
+    {
+        if (sSlots[i].pendingReady)
+        {
+            SDL_Texture *tex = CreateTextureFromMem(sRenderer, &sSlots[i].pendingImg, true);
+            free(sSlots[i].pendingImg.data);
+            sSlots[i].pendingImg.data = NULL;
+            sSlots[i].pendingImg.size = 0;
+            sSlots[i].pendingReady = FALSE;
+            if (tex)
+            {
+                if (sSlots[i].texture) SDL_DestroyTexture(sSlots[i].texture);
+                sSlots[i].texture = tex;
+                SDL_QueryTexture(tex, NULL, NULL, &sSlots[i].texW, &sSlots[i].texH);
+            }
+        }
+    }
+    SDL_UnlockMutex(sSpriteMutex);
+}
+
+void E621Mod_Shutdown(void)
+{
+    for (int i = 0; i < E621_MAX_BG_COUNT; i++)
+        if (sBgTextures[i]) SDL_DestroyTexture(sBgTextures[i]);
+        for (int i = 0; i < MAX_SPRITE_SLOTS; i++)
+            if (sSlots[i].texture) SDL_DestroyTexture(sSlots[i].texture);
+            if (sFrameAtlas) SDL_DestroyTexture(sFrameAtlas);
+            if (sCurlMutex) SDL_DestroyMutex(sCurlMutex);
+            if (sBgMutex) SDL_DestroyMutex(sBgMutex);
+            if (sSpriteMutex) SDL_DestroyMutex(sSpriteMutex);
+            if (sSharedCurl) curl_easy_cleanup(sSharedCurl);
+            curl_global_cleanup();
+}

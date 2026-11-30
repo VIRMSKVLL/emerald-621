@@ -8,6 +8,7 @@
 #include "data.h"
 #include "pokemon.h"
 #include "constants/trainers.h"
+#include "platform/e621_mod.h"
 
 #define PICS_COUNT 8
 
@@ -23,6 +24,9 @@ struct PicData
     u8 spriteId;
     u8 active;
 };
+
+static u16 sActiveMonSpriteId = 0xFFFF;
+static bool8 sLastDecompressWasMon = FALSE;
 
 static EWRAM_DATA struct SpriteTemplate sCreatingSpriteTemplate = {};
 static EWRAM_DATA struct PicData sSpritePics[PICS_COUNT] = {};
@@ -54,11 +58,14 @@ bool16 ResetAllPicSprites(void)
     for (i = 0; i < PICS_COUNT; i ++)
         sSpritePics[i] = sDummyPicData;
 
+    sActiveMonSpriteId = 0xFFFF;
     return FALSE;
 }
 
+
 static bool16 DecompressPic(u16 species, u32 personality, bool8 isFrontPic, u8 *dest, bool8 isTrainer, bool8 ignoreDeoxys)
 {
+    sLastDecompressWasMon = !isTrainer;
     if (!isTrainer)
     {
         if (isFrontPic)
@@ -188,8 +195,11 @@ static u16 CreatePicSprite(u16 species, u32 otId, u32 personality, bool8 isFront
     sSpritePics[i].paletteTag = paletteTag;
     sSpritePics[i].spriteId = spriteId;
     sSpritePics[i].active = TRUE;
+    if (sLastDecompressWasMon)
+        sActiveMonSpriteId = spriteId;
     return spriteId;
 }
+
 
 static u16 CreatePicSprite_HandleDeoxys(u16 species, u32 otId, u32 personality, bool8 isFrontPic, s16 x, s16 y, u8 paletteSlot, u16 paletteTag, bool8 isTrainer)
 {
@@ -270,8 +280,11 @@ u16 CreateMonPicSprite_Affine(u16 species, u32 otId, u32 personality, u8 flags, 
     sSpritePics[i].paletteTag = paletteTag;
     sSpritePics[i].spriteId = spriteId;
     sSpritePics[i].active = TRUE;
+    sActiveMonSpriteId = spriteId;
     return spriteId;
 }
+
+
 
 static u16 FreeAndDestroyPicSpriteInternal(u16 spriteId)
 {
@@ -294,8 +307,14 @@ static u16 FreeAndDestroyPicSpriteInternal(u16 spriteId)
     DestroySprite(&gSprites[spriteId]);
     Free(framePics);
     Free(images);
+    if (spriteId == sActiveMonSpriteId)
+    {
+        sActiveMonSpriteId = 0xFFFF;
+        E621Mod_ClearUiSprite();
+    }
     sSpritePics[i] = sDummyPicData;
     return 0;
+
 }
 
 static u16 LoadPicSpriteInWindow(u16 species, u32 otId, u32 personality, bool8 isFrontPic, u8 paletteSlot, u8 windowId, bool8 isTrainer)
@@ -378,4 +397,26 @@ u16 PlayerGenderToFrontTrainerPicId_Debug(u8 gender, bool8 getClass)
             return gFacilityClassToPicIndex[FACILITY_CLASS_BRENDAN];
     }
     return gender;
+}
+
+bool8 E621Mod_GetActiveMonUiPos(s32 species, s16 *outX, s16 *outY, const struct Sprite **outSpr)
+{
+    (void)species;
+    if (sActiveMonSpriteId < MAX_SPRITES && gSprites[sActiveMonSpriteId].inUse)
+    {
+        *outX = gSprites[sActiveMonSpriteId].x + gSprites[sActiveMonSpriteId].x2;
+        *outY = gSprites[sActiveMonSpriteId].y + gSprites[sActiveMonSpriteId].y2;
+        if (outSpr != NULL)
+            *outSpr = &gSprites[sActiveMonSpriteId];
+        return TRUE;
+    }
+    if (outSpr != NULL)
+        *outSpr = NULL;
+    return FALSE;
+}
+
+void E621Mod_HideActiveMonUiSprite(void)
+{
+    if (sActiveMonSpriteId < MAX_SPRITES && gSprites[sActiveMonSpriteId].inUse)
+        gSprites[sActiveMonSpriteId].invisible = TRUE;
 }
