@@ -46,6 +46,7 @@
 #include "constants/region_map_sections.h"
 #include "constants/rgb.h"
 #include "constants/songs.h"
+#include "platform/e621_mod.h"
 
 enum {
     PSS_PAGE_INFO,
@@ -1616,6 +1617,7 @@ static void Task_ChangeSummaryMon(u8 taskId)
         break;
     case 1:
         SummaryScreen_DestroyAnimDelayTask();
+        E621Mod_ClearUiSprite();
         DestroySpriteAndFreeResources(&gSprites[sMonSummaryScreen->spriteIds[SPRITE_ARR_ID_MON]]);
         break;
     case 2:
@@ -3960,8 +3962,10 @@ static u8 CreateMonSprite(struct Pokemon *unused)
     else
         gSprites[spriteId].hFlip = FALSE;
 
+    E621Mod_SetUiSpriteId(spriteId);
     return spriteId;
 }
+
 
 static void SpriteCB_Pokemon(struct Sprite *sprite)
 {
@@ -4004,6 +4008,7 @@ static void StopPokemonAnimations(void)  // A subtle effect, this function stops
     u16 i;
     u16 paletteIndex;
 
+    E621Mod_ClearUiSprite();
     gSprites[sMonSummaryScreen->spriteIds[SPRITE_ARR_ID_MON]].animPaused = TRUE;
     gSprites[sMonSummaryScreen->spriteIds[SPRITE_ARR_ID_MON]].callback = SpriteCallbackDummy;
     StopPokemonAnimationDelayTask();

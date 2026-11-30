@@ -399,21 +399,30 @@ u16 PlayerGenderToFrontTrainerPicId_Debug(u8 gender, bool8 getClass)
     return gender;
 }
 
+static u16 sOverrideUiSpriteId = 0xFFFF;
+
+void E621Mod_SetUiSpriteId(u16 spriteId)
+{
+    sOverrideUiSpriteId = spriteId;
+}
+
 bool8 E621Mod_GetActiveMonUiPos(s32 species, s16 *outX, s16 *outY, const struct Sprite **outSpr)
 {
     (void)species;
-    if (sActiveMonSpriteId < MAX_SPRITES && gSprites[sActiveMonSpriteId].inUse)
+    u16 targetId = (sOverrideUiSpriteId < MAX_SPRITES) ? sOverrideUiSpriteId : sActiveMonSpriteId;
+    if (targetId < MAX_SPRITES && gSprites[targetId].inUse)
     {
-        *outX = gSprites[sActiveMonSpriteId].x + gSprites[sActiveMonSpriteId].x2;
-        *outY = gSprites[sActiveMonSpriteId].y + gSprites[sActiveMonSpriteId].y2;
+        *outX = gSprites[targetId].x + gSprites[targetId].x2;
+        *outY = gSprites[targetId].y + gSprites[targetId].y2;
         if (outSpr != NULL)
-            *outSpr = &gSprites[sActiveMonSpriteId];
+            *outSpr = &gSprites[targetId];
         return TRUE;
     }
     if (outSpr != NULL)
         *outSpr = NULL;
     return FALSE;
 }
+
 
 void E621Mod_HideActiveMonUiSprite(void)
 {

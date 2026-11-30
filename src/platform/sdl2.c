@@ -70,6 +70,8 @@ static u8 sBorderBackground;
 static bool sHasBorderBackgroundConfig;
 static u8 sBackgroundOrderVersion;
 static u8 sPlatformSettings[PLATFORM_SETTING_COUNT] = {0, 4, 0, 1, 1, 10};
+static SDL_Texture *sUiOverlayTexture = NULL;
+
 #ifdef __ANDROID__
 static SDL_GameController *androidController;
 #endif
@@ -416,8 +418,12 @@ int main(int argc, char **argv)
                             gameWidth, gameHeight};
                             SDL_RenderCopy(sdlRenderer, sdlTexture, NULL, &gameViewport);
                             E621Mod_RenderActiveSprites(sdlRenderer, &gameViewport);
-                            if (sPlatformSettings[PLATFORM_SETTING_BORDER])
-                                E621Mod_RenderDynamicBorder(sdlRenderer, &gameViewport);
+                            if (sUiOverlayTexture != NULL && E621Mod_HasActiveSprites())
+                                SDL_RenderCopy(sdlRenderer, sUiOverlayTexture, NULL, &gameViewport);
+                        if (sPlatformSettings[PLATFORM_SETTING_BORDER])
+                            E621Mod_RenderDynamicBorder(sdlRenderer, &gameViewport);
+
+
 #else
                         if (sdlRenderer) SDL_RenderCopy(sdlRenderer, sdlTexture, NULL, NULL);
 #endif
@@ -477,6 +483,7 @@ int main(int argc, char **argv)
         SDL_DestroyTexture(sdlBackgroundTextures[i]);
     SDL_DestroyTexture(sdlBorderTexture);
 #endif
+    if (sUiOverlayTexture) SDL_DestroyTexture(sUiOverlayTexture);
     E621Mod_Shutdown();
 #ifdef NATIVE_LINUX
     IMG_Quit();
@@ -1197,10 +1204,13 @@ u16 Platform_GetKeyInput(void)
     return keyboardKeys;
 }
 
+
 void VDraw(SDL_Texture *texture)
 {
     static uint16_t gbaImage[DISPLAY_WIDTH * DISPLAY_HEIGHT];
     static uint32_t image[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+
+    E621Mod_PreDrawFrame();
 
     static int sClassicFrames = 0;
     sClassicFrames++;
@@ -1218,6 +1228,62 @@ void VDraw(SDL_Texture *texture)
         image[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
     }
     SDL_UpdateTexture(texture, NULL, image, DISPLAY_WIDTH * sizeof(Uint32));
+
+    // Pass 2: Render BG0 (textboxes, battle menus, Summary text) over HD sprites ONLY when an HD sprite is active
+    if (sdlRenderer != NULL && E621Mod_HasActiveSprites())
+    {
+        if (sUiOverlayTexture == NULL)
+        {
+            sUiOverlayTexture = SDL_CreateTexture(sdlRenderer, SDL_PIXELFORMAT_ARGB8888,
+                                                  SDL_TEXTUREACCESS_STREAMING,
+                                                  DISPLAY_WIDTH, DISPLAY_HEIGHT);
+            if (sUiOverlayTexture != NULL)
+                SDL_SetTextureBlendMode(sUiOverlayTexture, SDL_BLENDMODE_BLEND);
+        }
+
+        if (sUiOverlayTexture != NULL)
+        {
+            static uint16_t uiGbaImage[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+            static uint32_t uiImage[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+
+            uint16_t oldDispCnt  = REG_DISPCNT;
+            uint16_t oldBldCnt   = REG_BLDCNT;
+            uint16_t oldDispStat = REG_DISPSTAT;
+            uint16_t oldBackdrop = *(uint16_t *)PLTT;
+
+            // Keep ONLY BG0 (0x0100); disable BG1/BG2/BG3/OBJ and HBlank/VCount interrupts
+            REG_DISPCNT  = (oldDispCnt & ~(0x0200 | 0x0400 | 0x0800 | 0x1000));
+            REG_BLDCNT   = 0;
+            REG_DISPSTAT = 0;
+            *(uint16_t *)PLTT = 0x7C1F;
+
+            DrawFrame(uiGbaImage);
+
+            *(uint16_t *)PLTT = oldBackdrop;
+            REG_DISPSTAT = oldDispStat;
+            REG_BLDCNT   = oldBldCnt;
+            REG_DISPCNT  = oldDispCnt;
+
+            for (int i = 0; i < DISPLAY_WIDTH * DISPLAY_HEIGHT; i++)
+            {
+                uint16_t color = uiGbaImage[i];
+                if (color == 0x7C1F)
+                {
+                    uiImage[i] = 0;
+                }
+                else
+                {
+                    uint32_t r = (color & 0x1F) * 255 / 31;
+                    uint32_t g = ((color >> 5) & 0x1F) * 255 / 31;
+                    uint32_t b = ((color >> 10) & 0x1F) * 255 / 31;
+                    uiImage[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            }
+            SDL_UpdateTexture(sUiOverlayTexture, NULL, uiImage, DISPLAY_WIDTH * sizeof(Uint32));
+        }
+    }
+
+
     REG_VCOUNT = 161; // prep for being in VBlank period
 }
 

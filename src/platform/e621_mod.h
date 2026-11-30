@@ -26,8 +26,12 @@ void E621Mod_RenderDynamicBorder(struct SDL_Renderer *renderer, const struct SDL
 // Feature 3: HD e621 Pokémon Battle/Summary/Party Sprites
 void E621Mod_OnLoadMonPic(s32 species, bool8 isFrontPic);
 void E621Mod_RerollActiveSprites(void);
+void E621Mod_PreDrawFrame(void);
 void E621Mod_RenderActiveSprites(struct SDL_Renderer *renderer, const struct SDL_Rect *gameViewport);
+bool8 E621Mod_HasActiveSprites(void);
+void E621Mod_SetUiSpriteId(u16 spriteId);
 void E621Mod_ClearUiSprite(void);
+
 
 bool8 E621Mod_GetActiveMonUiPos(s32 species, s16 *outX, s16 *outY, const struct Sprite **outSpr);
 void E621Mod_HideActiveMonUiSprite(void);
