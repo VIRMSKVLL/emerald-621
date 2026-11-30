@@ -826,21 +826,30 @@ static bool8 IsVanillaSpriteVisible(const struct Sprite *spr, bool8 allowAffineA
     return TRUE;
 }
 
+static void HideBattleSpriteViaObjWindow(struct Sprite *spr)
+{
+    // ST_OAM_OBJ_WINDOW makes the GBA PPU skip drawing the sprite's pixels
+    // without touching spr->invisible or breaking send-out animations
+    spr->oam.objMode = ST_OAM_OBJ_WINDOW;
+}
+
 void E621Mod_PreDrawFrame(void)
 {
     sAnyHdSpriteDrawnThisFrame = FALSE;
 
     if (gMain.inBattle)
     {
-        // Hide Enemy Front Sprite + secondary animation sprites
+        // Slot 0: Enemy Front Sprite
         u8 enemySprId = gBattlerSpriteIds[B_POSITION_OPPONENT_LEFT];
-        if (sSlots[0].active && sSlots[0].texture != NULL && enemySprId < MAX_SPRITES)
+        if ((sSlots + 0)->active && (sSlots + 0)->texture != NULL && enemySprId < MAX_SPRITES)
         {
             struct Sprite *enemySpr = &gSprites[enemySprId];
-            if (IsVanillaSpriteVisible(enemySpr, TRUE))
+            if (enemySpr->inUse && !enemySpr->invisible)
             {
                 sAnyHdSpriteDrawnThisFrame = TRUE;
-                HideVanillaGbaSpriteNonDestructive(enemySpr);
+                HideBattleSpriteViaObjWindow(enemySpr);
+
+                // Also hide any secondary front-animation overlay sprites on the opponent side
                 for (int i = 0; i < MAX_SPRITES; i++)
                 {
                     if (i != enemySprId && gSprites[i].inUse && !gSprites[i].invisible
@@ -849,32 +858,32 @@ void E621Mod_PreDrawFrame(void)
                         && abs(gSprites[i].x - enemySpr->x) <= 8
                         && abs(gSprites[i].y - enemySpr->y) <= 8)
                     {
-                        HideVanillaGbaSpriteNonDestructive(&gSprites[i]);
+                        HideBattleSpriteViaObjWindow(&gSprites[i]);
                     }
                 }
             }
         }
 
-        // Hide Player Back Sprite
+        // Slot 1: Player Back Sprite
         u8 playerSprId = gBattlerSpriteIds[B_POSITION_PLAYER_LEFT];
-        if (sSlots[1].active && sSlots[1].texture != NULL && playerSprId < MAX_SPRITES)
+        if ((sSlots + 1)->active && (sSlots + 1)->texture != NULL && playerSprId < MAX_SPRITES)
         {
             struct Sprite *playerSpr = &gSprites[playerSprId];
-            if (IsVanillaSpriteVisible(playerSpr, TRUE))
+            if (playerSpr->inUse && !playerSpr->invisible)
             {
                 sAnyHdSpriteDrawnThisFrame = TRUE;
-                HideVanillaGbaSpriteNonDestructive(playerSpr);
+                HideBattleSpriteViaObjWindow(playerSpr);
             }
         }
     }
     else
     {
         // Hide UI / Intro / Summary Screen Sprite before DrawFrame rasterizes it
-        if (sSlots[3].active && sSlots[3].texture != NULL)
+        if ((sSlots + 3)->active && (sSlots + 3)->texture != NULL)
         {
             s16 monX, monY;
             const struct Sprite *uiSpr = NULL;
-            if (E621Mod_GetActiveMonUiPos(sSlots[3].species, &monX, &monY, &uiSpr) && uiSpr != NULL)
+            if (E621Mod_GetActiveMonUiPos((sSlots + 3)->species, &monX, &monY, &uiSpr) && uiSpr != NULL)
             {
                 u8 uiSprId = (u8)(uiSpr - gSprites);
                 struct Sprite *spr = &gSprites[uiSprId];
@@ -883,9 +892,9 @@ void E621Mod_PreDrawFrame(void)
                 {
                     sAnyHdSpriteDrawnThisFrame = TRUE;
                     if (isSummaryScreen)
-                        spr->invisible = TRUE; // Hides vanilla sprite immediately even during cry bounce
-                        else
-                            HideVanillaGbaSpriteNonDestructive(spr);
+                        spr->invisible = TRUE;
+                    else
+                        HideVanillaGbaSpriteNonDestructive(spr);
                 }
             }
         }
@@ -903,7 +912,7 @@ static void DrawTextureBottomCenterFitBox(SDL_Renderer *renderer, SDL_Texture *t
     dst.w = (int)(texW * scale);
     dst.h = (int)(texH * scale);
     dst.x = box.x + (box.w - dst.w) / 2;
-    dst.y = box.y + (box.h - dst.h); // Align bottom of image to bottom of box
+    dst.y = box.y + (box.h - dst.h);
     SDL_RenderCopy(renderer, tex, NULL, &dst);
 }
 
@@ -914,7 +923,6 @@ static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
 {
     if (!tex || texW <= 0 || texH <= 0) return;
 
-    // 1. Live opacity from GBA screen fade (gPaletteFade.y: 0..16)
     int alpha = 255;
     if (gPaletteFade.active)
     {
@@ -922,7 +930,6 @@ static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
         if (alpha < 0) alpha = 0;
     }
 
-    // 2. Hardware semi-transparency (Pokeball flash, fainting, Double Team)
     if (spr != NULL && spr->oam.objMode == ST_OAM_OBJ_BLEND)
     {
         int eva = REG_BLDALPHA & 0x1F;
@@ -930,7 +937,6 @@ static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
         alpha = (alpha * eva) / 16;
     }
 
-    // 3. Hardware Window clipping (WIN0 / WIN1)
     u16 dispcnt = REG_DISPCNT;
     if ((dispcnt & DISPCNT_OBJWIN_ON) == 0 && (dispcnt & (DISPCNT_WIN0_ON | DISPCNT_WIN1_ON)))
     {
@@ -967,13 +973,11 @@ static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
     int boxW = (int)(boxGbaSize * sx);
     int boxH = (int)(boxGbaSize * sy);
     int centerX = vp->x + (int)(gbaCenterX * sx);
-    // Anchor bottom of bounding box to bottom of the 64x64 GBA sprite (gbaCenterY + 32)
     int bottomY = vp->y + (int)((gbaCenterY + 32) * sy);
 
     SDL_Rect box = { centerX - boxW / 2, bottomY - boxH, boxW, boxH };
     DrawTextureBottomCenterFitBox(renderer, tex, texW, texH, box);
 }
-
 
 void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
 {
@@ -982,47 +986,47 @@ void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
 
     if (gMain.inBattle)
     {
-        sSlots[3].active = FALSE;
+        (sSlots + 3)->active = FALSE;
 
         // Slot 0: Enemy Front Sprite
         u8 enemySprId = gBattlerSpriteIds[B_POSITION_OPPONENT_LEFT];
-        if (sSlots[0].active && sSlots[0].texture != NULL && enemySprId < MAX_SPRITES)
+        if ((sSlots + 0)->active && (sSlots + 0)->texture != NULL && enemySprId < MAX_SPRITES)
         {
             struct Sprite *spr = &gSprites[enemySprId];
-            if (IsVanillaSpriteVisible(spr, TRUE))
+            if (spr->inUse && !spr->invisible)
             {
-                HideVanillaGbaSpriteNonDestructive(spr);
-                DrawCenteredAtGbaPos(renderer, vp, sSlots[0].texture,
-                                     sSlots[0].texW, sSlots[0].texH,
+                HideBattleSpriteViaObjWindow(spr);
+                DrawCenteredAtGbaPos(renderer, vp, (sSlots + 0)->texture,
+                                     (sSlots + 0)->texW, (sSlots + 0)->texH,
                                      spr->x + spr->x2, spr->y + spr->y2, 84, spr);
             }
         }
 
         // Slot 1: Player Back Sprite
         u8 playerSprId = gBattlerSpriteIds[B_POSITION_PLAYER_LEFT];
-        if (sSlots[1].active && sSlots[1].texture != NULL && playerSprId < MAX_SPRITES)
+        if ((sSlots + 1)->active && (sSlots + 1)->texture != NULL && playerSprId < MAX_SPRITES)
         {
             struct Sprite *spr = &gSprites[playerSprId];
-            if (IsVanillaSpriteVisible(spr, TRUE))
+            if (spr->inUse && !spr->invisible)
             {
-                HideVanillaGbaSpriteNonDestructive(spr);
-                DrawCenteredAtGbaPos(renderer, vp, sSlots[1].texture,
-                                     sSlots[1].texW, sSlots[1].texH,
+                HideBattleSpriteViaObjWindow(spr);
+                DrawCenteredAtGbaPos(renderer, vp, (sSlots + 1)->texture,
+                                     (sSlots + 1)->texW, (sSlots + 1)->texH,
                                      spr->x + spr->x2, spr->y + spr->y2, 84, spr);
             }
         }
     }
     else
     {
-        sSlots[0].active = FALSE;
-        sSlots[1].active = FALSE;
+        (sSlots + 0)->active = FALSE;
+        (sSlots + 1)->active = FALSE;
 
         // Slot 3: Intro / Summary Screen / Egg Hatch / UI Preview
-        if (sSlots[3].active && sSlots[3].texture != NULL)
+        if ((sSlots + 3)->active && (sSlots + 3)->texture != NULL)
         {
             s16 monX, monY;
             const struct Sprite *uiSpr = NULL;
-            if (E621Mod_GetActiveMonUiPos(sSlots[3].species, &monX, &monY, &uiSpr) && uiSpr != NULL)
+            if (E621Mod_GetActiveMonUiPos((sSlots + 3)->species, &monX, &monY, &uiSpr) && uiSpr != NULL)
             {
                 u8 uiSprId = (u8)(uiSpr - gSprites);
                 struct Sprite *spr = &gSprites[uiSprId];
@@ -1034,14 +1038,15 @@ void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
                     else
                         HideVanillaGbaSpriteNonDestructive(spr);
 
-                    DrawCenteredAtGbaPos(renderer, vp, sSlots[3].texture,
-                                         sSlots[3].texW, sSlots[3].texH,
+                    DrawCenteredAtGbaPos(renderer, vp, (sSlots + 3)->texture,
+                                         (sSlots + 3)->texW, (sSlots + 3)->texH,
                                          monX, monY, 80, spr);
                 }
             }
         }
     }
 }
+
 
 
 void E621Mod_ClearUiSprite(void)
