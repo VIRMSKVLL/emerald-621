@@ -29,8 +29,8 @@
 // ---------------------------------------------------------------------------
 // Configuration (Auto-created as e621_config.txt on first run)
 // ---------------------------------------------------------------------------
-static char sBgTags[256] = "pokemon+widescreen+-comic+rating:e+score:>30";
-static char sSpriteTags[256] = "solo+-comic+rating:e+score:>30";
+static char sBgTags[256] = "pokemon+wallpaper+-animated";
+static char sSpriteTags[256] = "solo+-comic+rating:e+score:>30+-animated+simple_background";
 
 static void LoadOrCreateConfig(void)
 {
