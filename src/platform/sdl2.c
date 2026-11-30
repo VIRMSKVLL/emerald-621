@@ -1283,6 +1283,53 @@ void VDraw(SDL_Texture *texture)
         }
     }
 
+    // Pass 3: Capture mon-masked BG1 (stat up/down arrows, etc.) so HD sprites can
+    // re-apply the effect on their own alpha instead of the original 64x64 silhouette.
+    if (sdlRenderer != NULL && E621Mod_NeedsBg1EffectCapture())
+    {
+        static uint16_t bg1GbaImage[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+        static uint32_t bg1Image[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+
+        uint16_t oldDispCnt  = REG_DISPCNT;
+        uint16_t oldBldCnt   = REG_BLDCNT;
+        uint16_t oldDispStat = REG_DISPSTAT;
+        uint16_t oldBackdrop = *(uint16_t *)PLTT;
+
+        // Only BG1; no windows/OBJ so the scrolling graphic is unmasked
+        REG_DISPCNT  = DISPCNT_BG1_ON | (oldDispCnt & 7); // keep BG mode bits
+        REG_BLDCNT   = 0;
+        REG_DISPSTAT = 0;
+        *(uint16_t *)PLTT = 0x7C1F;
+
+        DrawFrame(bg1GbaImage);
+
+        *(uint16_t *)PLTT = oldBackdrop;
+        REG_DISPSTAT = oldDispStat;
+        REG_BLDCNT   = oldBldCnt;
+        REG_DISPCNT  = oldDispCnt;
+
+        for (int i = 0; i < DISPLAY_WIDTH * DISPLAY_HEIGHT; i++)
+        {
+            uint16_t color = bg1GbaImage[i];
+            if (color == 0x7C1F)
+            {
+                bg1Image[i] = 0;
+            }
+            else
+            {
+                uint32_t r = (color & 0x1F) * 255 / 31;
+                uint32_t g = ((color >> 5) & 0x1F) * 255 / 31;
+                uint32_t b = ((color >> 10) & 0x1F) * 255 / 31;
+                bg1Image[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        E621Mod_SetBg1EffectPixels(bg1Image);
+    }
+    else
+    {
+        E621Mod_SetBg1EffectPixels(NULL);
+    }
+
 
     REG_VCOUNT = 161; // prep for being in VBlank period
 }

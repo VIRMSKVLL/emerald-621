@@ -32,6 +32,9 @@ bool8 E621Mod_HasActiveSprites(void);
 void E621Mod_SetUiSpriteId(u16 spriteId);
 void E621Mod_ClearUiSprite(void);
 
+// Stat-up/down (and other mon-masked BG1) effects: capture + re-apply onto HD alpha
+bool8 E621Mod_NeedsBg1EffectCapture(void);
+void E621Mod_SetBg1EffectPixels(const u32 *argb240x160); // NULL clears
 
 bool8 E621Mod_GetActiveMonUiPos(s32 species, s16 *outX, s16 *outY, const struct Sprite **outSpr);
 void E621Mod_HideActiveMonUiSprite(void);

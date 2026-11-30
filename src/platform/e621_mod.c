@@ -833,9 +833,147 @@ static void HideBattleSpriteViaObjWindow(struct Sprite *spr)
     spr->oam.objMode = ST_OAM_OBJ_WINDOW;
 }
 
+// Stat up/down (and StartMonScrollingBgMask) show BG1 only inside an OBJ-window
+// silhouette copied from the original 64x64 battler tiles. HD art is an SDL overlay,
+// so that masked effect leaks under the fanart in the wrong shape. Detect that GPU
+// setup so we can suppress the vanilla mask and re-apply BG1 onto the HD alpha.
+static bool8 IsMonMaskedBg1EffectActive(void)
+{
+    u16 dispcnt = REG_DISPCNT;
+    u16 bldcnt = REG_BLDCNT;
+    if (!(dispcnt & DISPCNT_OBJWIN_ON))
+        return FALSE;
+    if (!(dispcnt & DISPCNT_BG1_ON))
+        return FALSE;
+    if ((bldcnt & BLDCNT_EFFECT_BLEND) == 0)
+        return FALSE;
+    if (!(bldcnt & BLDCNT_TGT1_BG1))
+        return FALSE;
+    // Mon-mask pattern: BG1 is hidden outside the object window
+    if (REG_WINOUT & WINOUT_WIN01_BG1)
+        return FALSE;
+    return TRUE;
+}
+
+static void DisableObjWindowInOamNear(s16 gbaX, s16 gbaY)
+{
+    // DrawFrame reads the OAM buffer built earlier this frame; patch it so the
+    // vanilla silhouette stops masking BG1 immediately (gSprites alone is one frame late).
+    for (int i = 0; i < 128; i++)
+    {
+        struct OamData *oam = &((struct OamData *)OAM)[i];
+        if (oam->objMode != ST_OAM_OBJ_WINDOW)
+            continue;
+
+        int x = (int)oam->x;
+        int y = (int)oam->y;
+        if (x >= DISPLAY_WIDTH)
+            x -= 512;
+        if (y >= DISPLAY_HEIGHT)
+            y -= 256;
+
+        // OAM x/y are top-left; battler sprite x/y are roughly center of 64x64
+        int cx = x + 32;
+        int cy = y + 32;
+        if (abs(cx - gbaX) <= 40 && abs(cy - gbaY) <= 40)
+            oam->affineMode = ST_OAM_AFFINE_ERASE; // disabled non-affine sprite
+    }
+}
+
+static void SuppressMonMaskWindowsForBattler(struct Sprite *battler, u8 battlerSprId)
+{
+    // Prefer affine hide over OBJ_WINDOW so this battler is not a window mask source
+    battler->oam.objMode = ST_OAM_OBJ_NORMAL;
+    HideVanillaGbaSpriteNonDestructive(battler);
+
+    // Hide CreateInvisibleSpriteCopy masks (and any other nearby window sprites)
+    for (int i = 0; i < MAX_SPRITES; i++)
+    {
+        if (i == battlerSprId)
+            continue;
+        if (!gSprites[i].inUse)
+            continue;
+        if (gSprites[i].oam.objMode != ST_OAM_OBJ_WINDOW)
+            continue;
+        if (gSprites[i].oam.shape != SPRITE_SHAPE(64x64)
+            || gSprites[i].oam.size != SPRITE_SIZE(64x64))
+            continue;
+        if (abs(gSprites[i].x - battler->x) > 8 || abs(gSprites[i].y - battler->y) > 8)
+            continue;
+        // Drop from next BuildOamBuffer; OAM patch below handles this frame
+        gSprites[i].invisible = TRUE;
+    }
+
+    DisableObjWindowInOamNear(battler->x + battler->x2, battler->y + battler->y2);
+}
+
+static SDL_Renderer *sRenderer = NULL;
+static SDL_Texture *sBg1EffectTex = NULL;
+static bool8 sBg1EffectReady = FALSE;
+static SDL_Texture *sHdCompositeRT = NULL;
+static int sHdCompositeRTW = 0;
+static int sHdCompositeRTH = 0;
+
+bool8 E621Mod_NeedsBg1EffectCapture(void)
+{
+    return sAnyHdSpriteDrawnThisFrame && IsMonMaskedBg1EffectActive();
+}
+
+void E621Mod_SetBg1EffectPixels(const u32 *argb240x160)
+{
+    if (!sRenderer || !argb240x160)
+    {
+        sBg1EffectReady = FALSE;
+        return;
+    }
+
+    if (!sBg1EffectTex)
+    {
+        sBg1EffectTex = SDL_CreateTexture(sRenderer, SDL_PIXELFORMAT_ARGB8888,
+                                          SDL_TEXTUREACCESS_STREAMING,
+                                          DISPLAY_WIDTH, DISPLAY_HEIGHT);
+        if (!sBg1EffectTex)
+        {
+            sBg1EffectReady = FALSE;
+            return;
+        }
+        SDL_SetTextureBlendMode(sBg1EffectTex, SDL_BLENDMODE_BLEND);
+    }
+
+    SDL_UpdateTexture(sBg1EffectTex, NULL, argb240x160, DISPLAY_WIDTH * (int)sizeof(u32));
+    sBg1EffectReady = TRUE;
+}
+
+static bool8 EnsureHdCompositeRT(SDL_Renderer *renderer, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return FALSE;
+    if (sHdCompositeRT && sHdCompositeRTW >= w && sHdCompositeRTH >= h)
+        return TRUE;
+
+    if (sHdCompositeRT)
+        SDL_DestroyTexture(sHdCompositeRT);
+
+    // Grow a bit so we recreate less often as the window is resized
+    int allocW = w + 32;
+    int allocH = h + 32;
+    sHdCompositeRT = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                       SDL_TEXTUREACCESS_TARGET, allocW, allocH);
+    if (!sHdCompositeRT)
+    {
+        sHdCompositeRTW = sHdCompositeRTH = 0;
+        return FALSE;
+    }
+    SDL_SetTextureBlendMode(sHdCompositeRT, SDL_BLENDMODE_BLEND);
+    sHdCompositeRTW = allocW;
+    sHdCompositeRTH = allocH;
+    return TRUE;
+}
+
 void E621Mod_PreDrawFrame(void)
 {
     sAnyHdSpriteDrawnThisFrame = FALSE;
+    bool8 remaskEffect = IsMonMaskedBg1EffectActive();
 
     if (gMain.inBattle)
     {
@@ -847,18 +985,25 @@ void E621Mod_PreDrawFrame(void)
             if (enemySpr->inUse && !enemySpr->invisible)
             {
                 sAnyHdSpriteDrawnThisFrame = TRUE;
-                HideBattleSpriteViaObjWindow(enemySpr);
-
-                // Also hide any secondary front-animation overlay sprites on the opponent side
-                for (int i = 0; i < MAX_SPRITES; i++)
+                if (remaskEffect)
                 {
-                    if (i != enemySprId && gSprites[i].inUse && !gSprites[i].invisible
-                        && gSprites[i].oam.shape == SPRITE_SHAPE(64x64)
-                        && gSprites[i].oam.size == SPRITE_SIZE(64x64)
-                        && abs(gSprites[i].x - enemySpr->x) <= 8
-                        && abs(gSprites[i].y - enemySpr->y) <= 8)
+                    SuppressMonMaskWindowsForBattler(enemySpr, enemySprId);
+                }
+                else
+                {
+                    HideBattleSpriteViaObjWindow(enemySpr);
+
+                    // Also hide any secondary front-animation overlay sprites on the opponent side
+                    for (int i = 0; i < MAX_SPRITES; i++)
                     {
-                        HideBattleSpriteViaObjWindow(&gSprites[i]);
+                        if (i != enemySprId && gSprites[i].inUse && !gSprites[i].invisible
+                            && gSprites[i].oam.shape == SPRITE_SHAPE(64x64)
+                            && gSprites[i].oam.size == SPRITE_SIZE(64x64)
+                            && abs(gSprites[i].x - enemySpr->x) <= 8
+                            && abs(gSprites[i].y - enemySpr->y) <= 8)
+                        {
+                            HideBattleSpriteViaObjWindow(&gSprites[i]);
+                        }
                     }
                 }
             }
@@ -872,7 +1017,10 @@ void E621Mod_PreDrawFrame(void)
             if (playerSpr->inUse && !playerSpr->invisible)
             {
                 sAnyHdSpriteDrawnThisFrame = TRUE;
-                HideBattleSpriteViaObjWindow(playerSpr);
+                if (remaskEffect)
+                    SuppressMonMaskWindowsForBattler(playerSpr, playerSprId);
+                else
+                    HideBattleSpriteViaObjWindow(playerSpr);
             }
         }
     }
@@ -964,8 +1112,6 @@ static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
     }
 
     if (alpha <= 0) return;
-    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-    SDL_SetTextureAlphaMod(tex, (Uint8)alpha);
 
     float sx = (float)vp->w / 240.0f;
     float sy = (float)vp->h / 160.0f;
@@ -976,6 +1122,67 @@ static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
     int bottomY = vp->y + (int)((gbaCenterY + 32) * sy);
 
     SDL_Rect box = { centerX - boxW / 2, bottomY - boxH, boxW, boxH };
+
+    bool8 applyBg1 = sBg1EffectReady && sBg1EffectTex && IsMonMaskedBg1EffectActive();
+    if (applyBg1 && EnsureHdCompositeRT(renderer, box.w, box.h))
+    {
+        SDL_Texture *prevTarget = SDL_GetRenderTarget(renderer);
+        SDL_Rect rtViewport = { 0, 0, box.w, box.h };
+
+        SDL_SetRenderTarget(renderer, sHdCompositeRT);
+        SDL_RenderSetViewport(renderer, &rtViewport);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
+        SDL_RenderClear(renderer);
+
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureAlphaMod(tex, (Uint8)alpha);
+        SDL_Rect hdBox = { 0, 0, box.w, box.h };
+        DrawTextureBottomCenterFitBox(renderer, tex, texW, texH, hdBox);
+
+        // Overlay real BG1 (stat arrows / mon-mask FX) clipped to HD alpha
+        int eva = REG_BLDALPHA & 0x1F;
+        if (eva > 16) eva = 16;
+        int fxAlpha = (eva * 255) / 16;
+        if (fxAlpha > 0)
+        {
+            SDL_BlendMode maskAdd = SDL_ComposeCustomBlendMode(
+                SDL_BLENDFACTOR_DST_ALPHA, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD,
+                SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD);
+            SDL_SetTextureBlendMode(sBg1EffectTex, maskAdd);
+            SDL_SetTextureAlphaMod(sBg1EffectTex, (Uint8)fxAlpha);
+
+            int gbaBoxX = gbaCenterX - boxGbaSize / 2;
+            int gbaBoxY = (gbaCenterY + 32) - boxGbaSize;
+            SDL_Rect bg1Src = { gbaBoxX, gbaBoxY, boxGbaSize, boxGbaSize };
+            if (bg1Src.x < 0) { bg1Src.w += bg1Src.x; bg1Src.x = 0; }
+            if (bg1Src.y < 0) { bg1Src.h += bg1Src.y; bg1Src.y = 0; }
+            if (bg1Src.x + bg1Src.w > DISPLAY_WIDTH) bg1Src.w = DISPLAY_WIDTH - bg1Src.x;
+            if (bg1Src.y + bg1Src.h > DISPLAY_HEIGHT) bg1Src.h = DISPLAY_HEIGHT - bg1Src.y;
+            if (bg1Src.w > 0 && bg1Src.h > 0)
+            {
+                // Map clipped GBA src into the same box space the HD sprite uses
+                SDL_Rect bg1Dst = {
+                    (int)((bg1Src.x - (gbaCenterX - boxGbaSize / 2)) * sx),
+                    (int)((bg1Src.y - ((gbaCenterY + 32) - boxGbaSize)) * sy),
+                    (int)(bg1Src.w * sx),
+                    (int)(bg1Src.h * sy)
+                };
+                SDL_RenderCopy(renderer, sBg1EffectTex, &bg1Src, &bg1Dst);
+            }
+            SDL_SetTextureAlphaMod(sBg1EffectTex, 255);
+            SDL_SetTextureBlendMode(sBg1EffectTex, SDL_BLENDMODE_BLEND);
+        }
+
+        SDL_RenderSetViewport(renderer, NULL);
+        SDL_SetRenderTarget(renderer, prevTarget);
+
+        SDL_Rect rtSrc = { 0, 0, box.w, box.h };
+        SDL_RenderCopy(renderer, sHdCompositeRT, &rtSrc, &box);
+        return;
+    }
+
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureAlphaMod(tex, (Uint8)alpha);
     DrawTextureBottomCenterFitBox(renderer, tex, texW, texH, box);
 }
 
@@ -983,6 +1190,7 @@ void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
 {
     if (!renderer || !vp) return;
     sFrameCounter++;
+    bool8 remaskEffect = IsMonMaskedBg1EffectActive();
 
     if (gMain.inBattle)
     {
@@ -995,7 +1203,10 @@ void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
             struct Sprite *spr = &gSprites[enemySprId];
             if (spr->inUse && !spr->invisible)
             {
-                HideBattleSpriteViaObjWindow(spr);
+                if (remaskEffect)
+                    SuppressMonMaskWindowsForBattler(spr, enemySprId);
+                else
+                    HideBattleSpriteViaObjWindow(spr);
                 DrawCenteredAtGbaPos(renderer, vp, (sSlots + 0)->texture,
                                      (sSlots + 0)->texW, (sSlots + 0)->texH,
                                      spr->x + spr->x2, spr->y + spr->y2, 84, spr);
@@ -1009,7 +1220,10 @@ void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
             struct Sprite *spr = &gSprites[playerSprId];
             if (spr->inUse && !spr->invisible)
             {
-                HideBattleSpriteViaObjWindow(spr);
+                if (remaskEffect)
+                    SuppressMonMaskWindowsForBattler(spr, playerSprId);
+                else
+                    HideBattleSpriteViaObjWindow(spr);
                 DrawCenteredAtGbaPos(renderer, vp, (sSlots + 1)->texture,
                                      (sSlots + 1)->texW, (sSlots + 1)->texH,
                                      spr->x + spr->x2, spr->y + spr->y2, 84, spr);
@@ -1059,8 +1273,6 @@ void E621Mod_ClearUiSprite(void)
 // ---------------------------------------------------------------------------
 // Module Lifecycle & Main-Thread Texture Upload
 // ---------------------------------------------------------------------------
-static SDL_Renderer *sRenderer = NULL;
-
 void E621Mod_Init(SDL_Renderer *renderer)
 {
     sRenderer = renderer;
@@ -1128,12 +1340,17 @@ void E621Mod_Shutdown(void)
 {
     for (int i = 0; i < E621_MAX_BG_COUNT; i++)
         if (sBgTextures[i]) SDL_DestroyTexture(sBgTextures[i]);
-        for (int i = 0; i < MAX_MEM_CACHE; i++)
-            if (sTexCache[i].texture) SDL_DestroyTexture(sTexCache[i].texture);
-            if (sFrameAtlas) SDL_DestroyTexture(sFrameAtlas);
-            if (sCurlMutex) SDL_DestroyMutex(sCurlMutex);
-            if (sBgMutex) SDL_DestroyMutex(sBgMutex);
-            if (sSpriteMutex) SDL_DestroyMutex(sSpriteMutex);
-            if (sSharedCurl) curl_easy_cleanup(sSharedCurl);
-            curl_global_cleanup();
+    for (int i = 0; i < MAX_MEM_CACHE; i++)
+        if (sTexCache[i].texture) SDL_DestroyTexture(sTexCache[i].texture);
+    if (sFrameAtlas) SDL_DestroyTexture(sFrameAtlas);
+    if (sBg1EffectTex) SDL_DestroyTexture(sBg1EffectTex);
+    if (sHdCompositeRT) SDL_DestroyTexture(sHdCompositeRT);
+    sBg1EffectTex = NULL;
+    sHdCompositeRT = NULL;
+    sBg1EffectReady = FALSE;
+    if (sCurlMutex) SDL_DestroyMutex(sCurlMutex);
+    if (sBgMutex) SDL_DestroyMutex(sBgMutex);
+    if (sSpriteMutex) SDL_DestroyMutex(sSpriteMutex);
+    if (sSharedCurl) curl_easy_cleanup(sSharedCurl);
+    curl_global_cleanup();
 }
