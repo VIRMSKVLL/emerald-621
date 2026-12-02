@@ -31,6 +31,9 @@ void E621Mod_RenderActiveSprites(struct SDL_Renderer *renderer, const struct SDL
 bool8 E621Mod_HasActiveSprites(void);
 void E621Mod_SetUiSpriteId(u16 spriteId);
 void E621Mod_ClearUiSprite(void);
+void E621Mod_RegisterUiSprite(u16 spriteId, s32 species, bool8 isFront);
+void E621Mod_UnregisterUiSprite(u16 spriteId);
+void E621Mod_OnTrainerSpriteDrawn(u8 battler);
 
 // Stat-up/down (and other mon-masked BG1) effects: capture + re-apply onto HD alpha
 bool8 E621Mod_NeedsBg1EffectCapture(void);

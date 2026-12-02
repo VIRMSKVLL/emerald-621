@@ -302,6 +302,7 @@ static u16 FreeAndDestroyPicSpriteInternal(u16 spriteId)
 
     framePics = sSpritePics[i].frames;
     images = sSpritePics[i].images;
+    E621Mod_UnregisterUiSprite(spriteId);
     if (sSpritePics[i].paletteTag != TAG_NONE)
         FreeSpritePaletteByTag(GetSpritePaletteTagByPaletteNum(gSprites[spriteId].oam.paletteNum));
     DestroySprite(&gSprites[spriteId]);

@@ -12,6 +12,7 @@
 #include "text_window.h"
 #include "main.h"
 #include "battle.h"
+#include "battle_anim.h"
 #include "data.h"
 #include "constants/species.h"
 #include "sprite.h"
@@ -29,8 +30,8 @@
 // ---------------------------------------------------------------------------
 // Configuration (Auto-created as e621_config.txt on first run)
 // ---------------------------------------------------------------------------
-static char sBgTags[256] = "pokemon+wallpaper+-animated";
-static char sSpriteTags[256] = "solo+-comic+rating:e+score:>30+-animated+simple_background";
+static char sBgTags[256] = "rating:e+wallpaper+-animated";
+static char sSpriteTags[256] = "solo+-comic+rating:e+score:>30+-animated+simple_background+-model_sheet";
 
 static void LoadOrCreateConfig(void)
 {
@@ -440,9 +441,13 @@ void E621Mod_RenderDynamicBorder(SDL_Renderer *renderer, const SDL_Rect *vp)
 // Feature 3: HD e621 Pokémon Battle/Summary/Party Sprite Replacer
 // ---------------------------------------------------------------------------
 #define MAX_SPRITE_SLOTS 4
+#define MAX_UI_SPRITE_SLOTS 8
+#define UI_SLOT_BASE MAX_SPRITE_SLOTS
+#define TOTAL_SPRITE_SLOTS (MAX_SPRITE_SLOTS + MAX_UI_SPRITE_SLOTS)
 #define MAX_MEM_CACHE 16
 
 // Slot 0: Enemy Front, Slot 1: Player Back, Slot 2: Secondary/Double, Slot 3: Summary/UI Mon
+// Slots 4+: explicit UI sprites (Pokédex list/info/cry/size, etc.)
 struct MonSpriteSlot {
     s32 species;
     u32 seed;
@@ -455,6 +460,14 @@ struct MonSpriteSlot {
     struct MemBuffer pendingImg;
     bool8 pendingReady;
     u32 lastSeenFrame;
+    // Explicit UI sprite binding (used by the Pokédex)
+    u16 uiSpriteId;
+    bool8 uiWasVisible;
+    bool8 uiAffine;
+    float uiScaleX;
+    float uiScaleY;
+    s16 uiDrawX;
+    s16 uiDrawY;
 };
 
 struct CachedMonTexture {
@@ -466,7 +479,7 @@ struct CachedMonTexture {
     u32 lastUsed;
 };
 
-static struct MonSpriteSlot sSlots[MAX_SPRITE_SLOTS];
+static struct MonSpriteSlot sSlots[TOTAL_SPRITE_SLOTS];
 static struct CachedMonTexture sTexCache[MAX_MEM_CACHE];
 static u32 sRerollSalt = 0;
 static SDL_mutex *sSpriteMutex = NULL;
@@ -794,6 +807,123 @@ void E621Mod_RerollActiveSprites(void)
     }
 }
 
+static void ClearSlot(int slotIdx)
+{
+    if (slotIdx < 0 || slotIdx >= TOTAL_SPRITE_SLOTS)
+        return;
+    SDL_LockMutex(sSpriteMutex);
+    sSlots[slotIdx].active = FALSE;
+    sSlots[slotIdx].texture = NULL;
+    sSlots[slotIdx].species = 0;
+    sSlots[slotIdx].seed = 0;
+    sSlots[slotIdx].uiWasVisible = FALSE;
+    sSlots[slotIdx].uiSpriteId = 0xFFFF;
+    sSlots[slotIdx].pendingReady = FALSE;
+    if (sSlots[slotIdx].pendingImg.data)
+    {
+        free(sSlots[slotIdx].pendingImg.data);
+        sSlots[slotIdx].pendingImg.data = NULL;
+        sSlots[slotIdx].pendingImg.size = 0;
+    }
+    SDL_UnlockMutex(sSpriteMutex);
+}
+
+void E621Mod_OnTrainerSpriteDrawn(u8 battler)
+{
+    u8 position = GetBattlerPosition(battler);
+
+    // A trainer sprite now occupies the battler's sprite slot. Drop the stale
+    // HD mon so it is not drawn over (and does not hide) the trainer.
+    if (position == B_POSITION_OPPONENT_LEFT)
+        ClearSlot(0);
+    else if (position == B_POSITION_PLAYER_LEFT)
+        ClearSlot(1);
+}
+
+void E621Mod_RegisterUiSprite(u16 spriteId, s32 species, bool8 isFront)
+{
+    if (spriteId >= MAX_SPRITES || species <= 0 || species >= NUM_SPECIES)
+        return;
+
+    int target = -1;
+    SDL_LockMutex(sSpriteMutex);
+    for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
+    {
+        if (sSlots[i].active && sSlots[i].uiSpriteId == spriteId)
+        {
+            target = i;
+            break;
+        }
+    }
+    if (target < 0)
+    {
+        for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
+        {
+            if (!sSlots[i].active)
+            {
+                target = i;
+                break;
+            }
+        }
+    }
+    if (target < 0)
+    {
+        u32 oldest = 0xFFFFFFFFu;
+        for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
+        {
+            if (sSlots[i].lastSeenFrame < oldest)
+            {
+                oldest = sSlots[i].lastSeenFrame;
+                target = i;
+            }
+        }
+    }
+    if (target < 0)
+    {
+        SDL_UnlockMutex(sSpriteMutex);
+        return;
+    }
+    u32 seed = GetActiveMonSeed(species, isFront);
+    if (sSlots[target].active && sSlots[target].uiSpriteId == spriteId
+        && sSlots[target].species == species && sSlots[target].seed == seed)
+    {
+        sSlots[target].lastSeenFrame = sFrameCounter;
+        SDL_UnlockMutex(sSpriteMutex);
+        return;
+    }
+    sSlots[target].uiSpriteId = spriteId;
+    sSlots[target].lastSeenFrame = sFrameCounter;
+    SDL_UnlockMutex(sSpriteMutex);
+
+    TriggerSlotFetch(target, species, seed, isFront);
+    sSlots[target].uiSpriteId = spriteId;
+}
+
+void E621Mod_UnregisterUiSprite(u16 spriteId)
+{
+    SDL_LockMutex(sSpriteMutex);
+    for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
+    {
+        if (sSlots[i].uiSpriteId == spriteId)
+        {
+            sSlots[i].active = FALSE;
+            sSlots[i].texture = NULL;
+            sSlots[i].species = 0;
+            sSlots[i].seed = 0;
+            sSlots[i].uiWasVisible = FALSE;
+            sSlots[i].uiSpriteId = 0xFFFF;
+            sSlots[i].pendingReady = FALSE;
+            if (sSlots[i].pendingImg.data)
+            {
+                free(sSlots[i].pendingImg.data);
+                sSlots[i].pendingImg.data = NULL;
+                sSlots[i].pendingImg.size = 0;
+            }
+        }
+    }
+    SDL_UnlockMutex(sSpriteMutex);
+}
+
 static void HideVanillaGbaSpriteNonDestructive(struct Sprite *spr)
 {
     // Maximum step size (0x7FFF) shrinks the GBA sprite to <1 pixel (invisible)
@@ -905,6 +1035,77 @@ static void SuppressMonMaskWindowsForBattler(struct Sprite *battler, u8 battlerS
     }
 
     DisableObjWindowInOamNear(battler->x + battler->x2, battler->y + battler->y2);
+}
+
+// Pokedex / other explicitly registered UI sprites. Captures the sprite's
+// transform this frame, then hides the vanilla GBA sprite before rasterizing.
+static void PreDrawUiSlots(void)
+{
+    for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
+    {
+        struct MonSpriteSlot *slot = &sSlots[i];
+        slot->uiWasVisible = FALSE;
+        if (!slot->active || slot->texture == NULL)
+            continue;
+        if (slot->uiSpriteId >= MAX_SPRITES)
+            continue;
+
+        struct Sprite *spr = &gSprites[slot->uiSpriteId];
+        if (!spr->inUse)
+            continue;
+
+        bool8 visible = !spr->invisible;
+        slot->uiDrawX = spr->x + spr->x2;
+        slot->uiDrawY = spr->y + spr->y2;
+        slot->uiAffine = (spr->oam.affineMode != ST_OAM_AFFINE_OFF);
+        slot->uiScaleX = 1.0f;
+        slot->uiScaleY = 1.0f;
+
+        if (slot->uiAffine && spr->oam.matrixNum < OAM_MATRIX_COUNT)
+        {
+            struct OamMatrix *mat = &gOamMatrices[spr->oam.matrixNum];
+
+            // GBA OAM matrices are screen-to-texture matrices: a/d store the
+            // inverse scale. HD drawing needs forward scale, so invert them.
+            // Identity is a = d = 0x100.
+            slot->uiScaleX = (mat->a != 0) ? (256.0f / (float)mat->a) : 1.0f;
+            slot->uiScaleY = (mat->d != 0) ? (256.0f / (float)mat->d) : 1.0f;
+            if (slot->uiScaleX < 0.01f) slot->uiScaleX = 0.01f;
+            if (slot->uiScaleY < 0.01f) slot->uiScaleY = 0.01f;
+        }
+
+        slot->uiWasVisible = visible;
+        if (!visible)
+            continue;
+
+        sAnyHdSpriteDrawnThisFrame = TRUE;
+        if (slot->uiAffine)
+            spr->invisible = TRUE;
+        else
+            HideVanillaGbaSpriteNonDestructive(spr);
+    }
+}
+
+static int GetBattleSafeBottomGba(void)
+{
+    int safeBottom = 72;
+    bool8 found = FALSE;
+
+    for (int battler = 0; battler < MAX_BATTLERS_COUNT; battler++)
+    {
+        if (GetBattlerSide(battler) != B_SIDE_PLAYER)
+            continue;
+        u8 healthboxId = gHealthboxSpriteIds[battler];
+        if (healthboxId >= MAX_SPRITES || !gSprites[healthboxId].inUse)
+            continue;
+        int top = gSprites[healthboxId].y + gSprites[healthboxId].centerToCornerVecY;
+        if (top > 0 && top < DISPLAY_HEIGHT && (!found || top < safeBottom))
+        {
+            safeBottom = top;
+            found = TRUE;
+        }
+    }
+    return safeBottom;
 }
 
 static SDL_Renderer *sRenderer = NULL;
@@ -1026,6 +1227,8 @@ void E621Mod_PreDrawFrame(void)
     }
     else
     {
+        PreDrawUiSlots();
+
         // Hide UI / Intro / Summary Screen Sprite before DrawFrame rasterizes it
         if ((sSlots + 3)->active && (sSlots + 3)->texture != NULL)
         {
@@ -1046,6 +1249,11 @@ void E621Mod_PreDrawFrame(void)
                 }
             }
         }
+
+        // OAM was already emitted for this frame. Rebuild it after hiding the
+        // vanilla sprites so HD-only sprites do not remain visible underneath.
+        BuildOamBuffer();
+        LoadOam();
     }
 }
 
@@ -1064,13 +1272,8 @@ static void DrawTextureBottomCenterFitBox(SDL_Renderer *renderer, SDL_Texture *t
     SDL_RenderCopy(renderer, tex, NULL, &dst);
 }
 
-static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
-                                 SDL_Texture *tex, int texW, int texH,
-                                 int gbaCenterX, int gbaCenterY, int boxGbaSize,
-                                 const struct Sprite *spr)
+static int GetSpriteDrawAlpha(const struct Sprite *spr)
 {
-    if (!tex || texW <= 0 || texH <= 0) return;
-
     int alpha = 255;
     if (gPaletteFade.active)
     {
@@ -1084,6 +1287,17 @@ static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
         if (eva > 16) eva = 16;
         alpha = (alpha * eva) / 16;
     }
+    return alpha;
+}
+
+static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
+                                 SDL_Texture *tex, int texW, int texH,
+                                 int gbaCenterX, int gbaCenterY, int boxGbaSize,
+                                 const struct Sprite *spr, int clipBottomGba)
+{
+    if (!tex || texW <= 0 || texH <= 0) return;
+
+    int alpha = GetSpriteDrawAlpha(spr);
 
     u16 dispcnt = REG_DISPCNT;
     if ((dispcnt & DISPCNT_OBJWIN_ON) == 0 && (dispcnt & (DISPCNT_WIN0_ON | DISPCNT_WIN1_ON)))
@@ -1123,12 +1337,46 @@ static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
 
     SDL_Rect box = { centerX - boxW / 2, bottomY - boxH, boxW, boxH };
 
+    SDL_Rect oldClip;
+    bool8 oldClipEnabled = SDL_RenderIsClipEnabled(renderer);
+    SDL_RenderGetClipRect(renderer, &oldClip);
+
+    SDL_Rect drawClip = oldClip;
+    bool8 drawClipEnabled = oldClipEnabled;
+    if (clipBottomGba > 0)
+    {
+        SDL_Rect limit;
+        int bottomScreen = vp->y + (int)(clipBottomGba * sy);
+        limit.x = vp->x;
+        limit.y = vp->y;
+        limit.w = vp->w;
+        limit.h = bottomScreen - vp->y;
+        if (limit.h < 0) limit.h = 0;
+
+        if (drawClipEnabled)
+        {
+            SDL_Rect intersect;
+            if (SDL_IntersectRect(&drawClip, &limit, &intersect))
+                drawClip = intersect;
+            else
+                drawClip.w = drawClip.h = 0;
+        }
+        else
+        {
+            drawClip = limit;
+            drawClipEnabled = TRUE;
+        }
+    }
+    SDL_RenderSetClipRect(renderer, drawClipEnabled ? &drawClip : NULL);
+
     bool8 applyBg1 = sBg1EffectReady && sBg1EffectTex && IsMonMaskedBg1EffectActive();
     if (applyBg1 && EnsureHdCompositeRT(renderer, box.w, box.h))
     {
         SDL_Texture *prevTarget = SDL_GetRenderTarget(renderer);
         SDL_Rect rtViewport = { 0, 0, box.w, box.h };
 
+        // The offscreen target uses its own coordinates; drop the screen clip.
+        SDL_RenderSetClipRect(renderer, NULL);
         SDL_SetRenderTarget(renderer, sHdCompositeRT);
         SDL_RenderSetViewport(renderer, &rtViewport);
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
@@ -1176,14 +1424,73 @@ static void DrawCenteredAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
         SDL_RenderSetViewport(renderer, NULL);
         SDL_SetRenderTarget(renderer, prevTarget);
 
+        SDL_RenderSetClipRect(renderer, drawClipEnabled ? &drawClip : NULL);
         SDL_Rect rtSrc = { 0, 0, box.w, box.h };
         SDL_RenderCopy(renderer, sHdCompositeRT, &rtSrc, &box);
+        SDL_RenderSetClipRect(renderer, oldClipEnabled ? &oldClip : NULL);
         return;
     }
 
     SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
     SDL_SetTextureAlphaMod(tex, (Uint8)alpha);
     DrawTextureBottomCenterFitBox(renderer, tex, texW, texH, box);
+    SDL_RenderSetClipRect(renderer, oldClipEnabled ? &oldClip : NULL);
+}
+
+// Carousel / size-screen sprites use an OAM affine matrix around the sprite
+// center. Reproduce that scale in SDL so the HD art follows the vanilla motion.
+static void DrawCenteredScaledAtGbaPos(SDL_Renderer *renderer, const SDL_Rect *vp,
+                                       SDL_Texture *tex, int texW, int texH,
+                                       int gbaCenterX, int gbaCenterY,
+                                       float scaleX, float scaleY,
+                                       int boxGbaSize, const struct Sprite *spr)
+{
+    if (!tex || texW <= 0 || texH <= 0) return;
+
+    int alpha = GetSpriteDrawAlpha(spr);
+    if (alpha <= 0) return;
+
+    float sx = (float)vp->w / 240.0f;
+    float sy = (float)vp->h / 160.0f;
+
+    int w = (int)(boxGbaSize * scaleX * sx);
+    int h = (int)(boxGbaSize * scaleY * sy);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+
+    int centerX = vp->x + (int)(gbaCenterX * sx);
+    int centerY = vp->y + (int)(gbaCenterY * sy);
+    SDL_Rect dst = { centerX - w / 2, centerY - h / 2, w, h };
+
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureAlphaMod(tex, (Uint8)alpha);
+    SDL_RenderCopy(renderer, tex, NULL, &dst);
+}
+
+static void RenderUiSlots(SDL_Renderer *renderer, const SDL_Rect *vp)
+{
+    for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
+    {
+        struct MonSpriteSlot *slot = &sSlots[i];
+        if (!slot->active || slot->texture == NULL || !slot->uiWasVisible)
+            continue;
+        if (slot->uiSpriteId >= MAX_SPRITES)
+            continue;
+
+        struct Sprite *spr = &gSprites[slot->uiSpriteId];
+        if (!spr->inUse)
+            continue;
+
+        if (slot->uiAffine)
+            DrawCenteredScaledAtGbaPos(renderer, vp, slot->texture,
+                                       slot->texW, slot->texH,
+                                       slot->uiDrawX, slot->uiDrawY,
+                                       slot->uiScaleX, slot->uiScaleY, 64, spr);
+        else
+            DrawCenteredAtGbaPos(renderer, vp, slot->texture,
+                                 slot->texW, slot->texH,
+                                 slot->uiDrawX, slot->uiDrawY, 64, spr, 0);
+    }
 }
 
 void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
@@ -1209,7 +1516,8 @@ void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
                     HideBattleSpriteViaObjWindow(spr);
                 DrawCenteredAtGbaPos(renderer, vp, (sSlots + 0)->texture,
                                      (sSlots + 0)->texW, (sSlots + 0)->texH,
-                                     spr->x + spr->x2, spr->y + spr->y2, 84, spr);
+                                     spr->x + spr->x2, spr->y + spr->y2, 84, spr,
+                                     GetBattleSafeBottomGba());
             }
         }
 
@@ -1226,7 +1534,7 @@ void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
                     HideBattleSpriteViaObjWindow(spr);
                 DrawCenteredAtGbaPos(renderer, vp, (sSlots + 1)->texture,
                                      (sSlots + 1)->texW, (sSlots + 1)->texH,
-                                     spr->x + spr->x2, spr->y + spr->y2, 84, spr);
+                                     spr->x + spr->x2, spr->y + spr->y2, 84, spr, 0);
             }
         }
     }
@@ -1254,10 +1562,12 @@ void E621Mod_RenderActiveSprites(SDL_Renderer *renderer, const SDL_Rect *vp)
 
                     DrawCenteredAtGbaPos(renderer, vp, (sSlots + 3)->texture,
                                          (sSlots + 3)->texW, (sSlots + 3)->texH,
-                                         monX, monY, 80, spr);
+                                         monX, monY, 80, spr, 0);
                 }
             }
         }
+
+        RenderUiSlots(renderer, vp);
     }
 }
 
@@ -1281,6 +1591,8 @@ void E621Mod_Init(SDL_Renderer *renderer)
     sCurlMutex = SDL_CreateMutex();
     sBgMutex = SDL_CreateMutex();
     sSpriteMutex = SDL_CreateMutex();
+    for (int i = 0; i < TOTAL_SPRITE_SLOTS; i++)
+        sSlots[i].uiSpriteId = 0xFFFF;
     LoadOrCreateConfig();
     E621Mod_RefreshBackgrounds();
 }
@@ -1313,7 +1625,7 @@ void E621Mod_Update(void)
 
     // 2. Upload any newly downloaded Pokémon sprites (with top-left cutout + memory cache)
     SDL_LockMutex(sSpriteMutex);
-    for (int i = 0; i < MAX_SPRITE_SLOTS; i++)
+    for (int i = 0; i < TOTAL_SPRITE_SLOTS; i++)
     {
         if (sSlots[i].pendingReady)
         {

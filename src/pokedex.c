@@ -24,6 +24,7 @@
 #include "task.h"
 #include "text_window.h"
 #include "trainer_pokemon_sprites.h"
+#include "platform/e621_mod.h"
 #include "trig.h"
 #include "window.h"
 #include "constants/rgb.h"
@@ -3044,32 +3045,45 @@ static void SpriteCB_PokedexListMonSprite(struct Sprite *sprite)
 
     if (sPokedexView->currentPage != PAGE_MAIN && sPokedexView->currentPage != PAGE_SEARCH_RESULTS)
     {
-        FreeAndDestroyMonPicSprite(sPokedexView->monSpriteIds[monId]);
+        if (sPokedexView->monSpriteIds[monId] != 0xFFFF)
+            FreeAndDestroyMonPicSprite(sPokedexView->monSpriteIds[monId]);
         sPokedexView->monSpriteIds[monId] = 0xFFFF;
     }
     else
     {
-        u32 var;
-        sprite->y2 = gSineTable[(u8)sprite->data[5]] * 76 / 256;
-        var = SAFE_DIV(0x10000, gSineTable[sprite->data[5] + 64]);
-        if (var > 0xFFFF)
-            var = 0xFFFF;
-        SetOamMatrix(sprite->data[1] + 1, 0x100, 0, 0, var);
-        sprite->oam.matrixNum = monId + 1;
+        s16 phase = sprite->data[5];
+        bool8 visible = (phase > -64 && phase < 64);
 
-        if (sprite->data[5] > -64 && sprite->data[5] < 64)
+        // The sine table is a 256-entry wrapped angle table plus 64 extra
+        // entries for cosine lookups. Normalize before indexing so a sprite
+        // that is being destroyed cannot read past the table.
+        sprite->y2 = (s16)(gSineTable[(u8)phase] * 76 / 256);
+        sprite->oam.affineMode = ST_OAM_AFFINE_NORMAL;
+        sprite->oam.matrixNum = monId + 1;
+        sprite->invisible = !visible;
+
+        if (visible)
         {
-            sprite->invisible = FALSE;
+            s16 cosine = gSineTable[(u8)(phase + 64)];
+            u32 var = 0xFFFF;
+
+            // Vanilla scales vertically by 1 / cos(phase). At the edge the
+            // cosine approaches zero; clamp instead of dividing by zero.
+            if (cosine > 0)
+            {
+                var = 0x10000u / (u32)cosine;
+                if (var > 0xFFFF)
+                    var = 0xFFFF;
+            }
+
+            SetOamMatrix(monId + 1, 0x100, 0, 0, (u16)var);
             sprite->data[0] = 1;
         }
-        else
-        {
-            sprite->invisible = TRUE;
-        }
 
-        if ((sprite->data[5] <= -64 || sprite->data[5] >= 64) && sprite->data[0] != 0)
+        if (!visible && sprite->data[0] != 0)
         {
-            FreeAndDestroyMonPicSprite(sPokedexView->monSpriteIds[monId]);
+            if (sPokedexView->monSpriteIds[monId] != 0xFFFF)
+                FreeAndDestroyMonPicSprite(sPokedexView->monSpriteIds[monId]);
             sPokedexView->monSpriteIds[monId] = 0xFFFF;
         }
     }
@@ -4673,7 +4687,14 @@ static u32 GetPokedexMonPersonality(u16 species)
 u16 CreateMonSpriteFromNationalDexNumber(u16 nationalNum, s16 x, s16 y, u16 paletteSlot)
 {
     nationalNum = NationalPokedexNumToSpecies(nationalNum);
-    return CreateMonPicSprite_HandleDeoxys(nationalNum, SHINY_ODDS, GetPokedexMonPersonality(nationalNum), TRUE, x, y, paletteSlot, TAG_NONE);
+    u16 spriteId = CreateMonPicSprite_HandleDeoxys(nationalNum, SHINY_ODDS, GetPokedexMonPersonality(nationalNum), TRUE, x, y, paletteSlot, TAG_NONE);
+    if (spriteId != 0xFFFF)
+    {
+        E621Mod_RegisterUiSprite(spriteId, nationalNum, TRUE);
+        // This sprite owns the HD rendering now; avoid a duplicate legacy UI slot.
+        E621Mod_ClearUiSprite();
+    }
+    return spriteId;
 }
 
 static u16 CreateSizeScreenTrainerPic(u16 species, s16 x, s16 y, s8 paletteSlot)

@@ -417,9 +417,11 @@ int main(int argc, char **argv)
                             (outputHeight - gameHeight) / 2,
                             gameWidth, gameHeight};
                             SDL_RenderCopy(sdlRenderer, sdlTexture, NULL, &gameViewport);
+                            SDL_RenderSetClipRect(sdlRenderer, &gameViewport);
                             E621Mod_RenderActiveSprites(sdlRenderer, &gameViewport);
                             if (sUiOverlayTexture != NULL && E621Mod_HasActiveSprites())
                                 SDL_RenderCopy(sdlRenderer, sUiOverlayTexture, NULL, &gameViewport);
+                        SDL_RenderSetClipRect(sdlRenderer, NULL);
                         if (sPlatformSettings[PLATFORM_SETTING_BORDER])
                             E621Mod_RenderDynamicBorder(sdlRenderer, &gameViewport);
 
