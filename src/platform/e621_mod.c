@@ -444,7 +444,7 @@ void E621Mod_RenderDynamicBorder(SDL_Renderer *renderer, const SDL_Rect *vp)
 #define MAX_UI_SPRITE_SLOTS 8
 #define UI_SLOT_BASE MAX_SPRITE_SLOTS
 #define TOTAL_SPRITE_SLOTS (MAX_SPRITE_SLOTS + MAX_UI_SPRITE_SLOTS)
-#define MAX_MEM_CACHE 16
+#define MAX_MEM_CACHE 64
 
 // Slot 0: Enemy Front, Slot 1: Player Back, Slot 2: Secondary/Double, Slot 3: Summary/UI Mon
 // Slots 4+: explicit UI sprites (Pokédex list/info/cry/size, etc.)
@@ -749,8 +749,37 @@ static int SpriteFetchThread(void *arg)
 static void TriggerSlotFetch(int slotIdx, s32 species, u32 seed, bool8 isFront)
 {
     SDL_LockMutex(sSpriteMutex);
-    sSlots[slotIdx].texture = NULL;
-    sSlots[slotIdx].pendingReady = FALSE;
+
+    // Single-flight + no restart for the same asset. Fast scrolling re-creates
+    // sprites and re-registers constantly; without this we'd spawn a duplicate
+    // fetch thread every time AND clear the current texture/pendingReady.
+    if (sSlots[slotIdx].species == species
+        && sSlots[slotIdx].seed == seed
+        && sSlots[slotIdx].isFront == isFront)
+    {
+        if (sSlots[slotIdx].fetching || sSlots[slotIdx].texture != NULL)
+        {
+            sSlots[slotIdx].active = TRUE;
+            sSlots[slotIdx].lastSeenFrame = sFrameCounter;
+            SDL_UnlockMutex(sSpriteMutex);
+            return;
+        }
+        if (sSlots[slotIdx].pendingReady)
+        {
+            sSlots[slotIdx].active = TRUE;
+            sSlots[slotIdx].lastSeenFrame = sFrameCounter;
+            SDL_UnlockMutex(sSpriteMutex);
+            return;
+        }
+    }
+
+    // Only clear current state when actually (re)starting a different fetch;
+    // don't blank a usable texture just because the same asset was re-requested.
+    if (!(sSlots[slotIdx].species == species && sSlots[slotIdx].seed == seed))
+    {
+        sSlots[slotIdx].texture = NULL;
+        sSlots[slotIdx].pendingReady = FALSE;
+    }
     sSlots[slotIdx].species = species;
     sSlots[slotIdx].seed = seed;
     sSlots[slotIdx].isFront = isFront;
