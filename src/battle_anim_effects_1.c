@@ -271,6 +271,11 @@ const union AnimCmd *const gSolarBeamBigOrbAnimTable[] =
     gSolarBeamBigOrbAnimCmds5,
     gSolarBeamBigOrbAnimCmds6,
     gSolarBeamBigOrbAnimCmds7,
+    // 8th entry: AnimHyperBeamOrb picks a random variant with animNum % 8.
+    // On GBA a 7-entry table silently read the adjacent small-orb table;
+    // make the small-orb variant explicit so animNum==7 can't read past the
+    // end of the array (SIGSEGV on PC targets).
+    gSolarBeamSmallOrbAnimCms,
 };
 
 const union AnimCmd *const gSolarBeamSmallOrbAnimTable[] =
