@@ -1231,7 +1231,7 @@ void VDraw(SDL_Texture *texture)
     }
     SDL_UpdateTexture(texture, NULL, image, DISPLAY_WIDTH * sizeof(Uint32));
 
-    // Pass 2: Render BG0 (textboxes, battle menus, Summary text) over HD sprites ONLY when an HD sprite is active
+    // Pass 2: Render UI backgrounds over HD sprites ONLY when an HD sprite is active
     if (sdlRenderer != NULL && E621Mod_HasActiveSprites())
     {
         if (sUiOverlayTexture == NULL)
@@ -1253,8 +1253,10 @@ void VDraw(SDL_Texture *texture)
             uint16_t oldDispStat = REG_DISPSTAT;
             uint16_t oldBackdrop = *(uint16_t *)PLTT;
 
-            // Keep ONLY BG0 (0x0100); disable BG1/BG2/BG3/OBJ and HBlank/VCount interrupts
-            REG_DISPCNT  = (oldDispCnt & ~(0x0200 | 0x0400 | 0x0800 | 0x1000));
+            // Keep UI backgrounds (BG0/BG1/BG2); disable BG3/OBJ so vanilla
+            // mon sprites cannot duplicate HD art. BG1/BG2 also restore the
+            // Pokedex wheel edges and other UI masks above the HD overlay.
+            REG_DISPCNT  = (oldDispCnt & ~(DISPCNT_BG3_ON | DISPCNT_OBJ_ON));
             REG_BLDCNT   = 0;
             REG_DISPSTAT = 0;
             *(uint16_t *)PLTT = 0x7C1F;

@@ -1,3 +1,3 @@
 # e621 Tag Configuration (use + instead of spaces)
-bg_tags=pokemon+wallpaper+-animated
-sprite_tags=solo+-comic+rating:e+score:>30+-animated+simple_background
+bg_tags=rating:e+wallpaper+-animated
+sprite_tags=solo+-comic+rating:e+score:>30+-animated+simple_background+-model_sheet
