@@ -3045,9 +3045,17 @@ static void SpriteCB_PokedexListMonSprite(struct Sprite *sprite)
 
     if (sPokedexView->currentPage != PAGE_MAIN && sPokedexView->currentPage != PAGE_SEARCH_RESULTS)
     {
-        if (sPokedexView->monSpriteIds[monId] != 0xFFFF)
-            FreeAndDestroyMonPicSprite(sPokedexView->monSpriteIds[monId]);
-        sPokedexView->monSpriteIds[monId] = 0xFFFF;
+        // On PAGE_INFO this sprite object is reused as the info-screen mon
+        // (LoadInfoScreen: tMonSpriteDone=TRUE, tMonSpriteId=this sprite) AND its
+        // e621 UI slot was re-registered for HD rendering. Do NOT destroy it
+        // (that would clear spr->inUse + unregister e621 slot4 and wipe both
+        // vanilla + HD). Only reclaim it once we're back on the wheel.
+        if (sPokedexView->currentPage != PAGE_INFO)
+        {
+            if (sPokedexView->monSpriteIds[monId] != 0xFFFF)
+                FreeAndDestroyMonPicSprite(sPokedexView->monSpriteIds[monId]);
+            sPokedexView->monSpriteIds[monId] = 0xFFFF;
+        }
     }
     else
     {
@@ -3298,10 +3306,36 @@ static void Task_LoadInfoScreen(u8 taskId)
         gMain.state++;
         break;
     case 5:
-        if (!gTasks[taskId].tMonSpriteDone)
         {
-            gTasks[taskId].tMonSpriteId = (u16)CreateMonSpriteFromNationalDexNumber(sPokedexListItem->dexNum, MON_PAGE_X, MON_PAGE_Y, 0);
-            gSprites[gTasks[taskId].tMonSpriteId].oam.priority = 0;
+            u16 spriteId;
+            u16 nationalNum;
+
+            if (!gTasks[taskId].tMonSpriteDone)
+            {
+                spriteId = (u16)CreateMonSpriteFromNationalDexNumber(sPokedexListItem->dexNum, MON_PAGE_X, MON_PAGE_Y, 0);
+                gTasks[taskId].tMonSpriteId = spriteId;
+            }
+            else
+            {
+                // Info screen reuses the exact same sprite object as the pokedex
+                // wheel (tMonSpriteDone=TRUE, tMonSpriteId=wheel sprite id).
+                spriteId = (u16)gTasks[taskId].tMonSpriteId;
+            }
+
+            if (spriteId < MAX_SPRITES)
+            {
+                gSprites[spriteId].oam.priority = 0;
+                // Hardcoded secondary refresh: ResetOtherVideoRegisters cleared
+                // e621 slot4 (E621Mod_UnregisterAllUiSprites) and, coming from the
+                // wheel, did NOT reset sprite/pic bookkeeping; the mon sprite is
+                // reused. E621Mod_RegisterUiSprite would no-op if already active
+                // with same uiSpriteId+species+seed, and slot3 was cleared. Force
+                // unregister + re-register + re-fetch so HD appears on info screen.
+                nationalNum = NationalPokedexNumToSpecies(sPokedexListItem->dexNum);
+                E621Mod_UnregisterUiSprite(spriteId);
+                E621Mod_RegisterUiSprite(spriteId, nationalNum, TRUE);
+                E621Mod_ClearUiSprite();
+            }
         }
         gMain.state++;
         break;
@@ -4492,6 +4526,10 @@ static void ResetOtherVideoRegisters(u16 regBits)
         ClearGpuRegBits(0, DISPCNT_OBJ_ON);
         ResetSpriteData();
         FreeAllSpritePalettes();
+        // Also reset pic-sprite bookkeeping + sActiveMonSpriteId (and e621
+        // registrations) so the pokedex mon sprite isn't shared with / reused
+        // on the next screen (e.g. the location/area screen).
+        ResetAllPicSprites();
         gReservedSpritePaletteCount = 8;
     }
 }

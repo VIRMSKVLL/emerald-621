@@ -1102,6 +1102,12 @@ void ProcessEvents(void)
             case SDLK_F5:
                 E621Mod_RefreshBackgrounds();
                 break;
+            case SDLK_F9:
+                {
+                    extern void Debug_TriggerEvolution(u16 postEvoSpecies);
+                    Debug_TriggerEvolution(0); // debug: trigger evolution on party slot 0
+                }
+                break;
             case SDLK_F6:
                 E621Mod_RerollActiveSprites();
                 break;

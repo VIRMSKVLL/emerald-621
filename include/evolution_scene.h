@@ -7,4 +7,7 @@ void TradeEvolutionScene(struct Pokemon *mon, u16 postEvoSpecies, u8 preEvoSprit
 
 extern void (*gCB2_AfterEvolution)(void);
 
+// DEBUG: trigger an evolution scene on demand (postEvoSpecies==SPECIES_NONE => auto).
+void Debug_TriggerEvolution(u16 postEvoSpecies);
+
 #endif // GUARD_EVOLUTION_SCENE_H

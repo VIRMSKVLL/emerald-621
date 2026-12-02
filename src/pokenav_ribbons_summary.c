@@ -952,7 +952,9 @@ static void ResetSpritesAndDrawMonFrontPic(struct Pokenav_RibbonsSummaryMenu *me
 
 static void DestroyRibbonsMonFrontPic(struct Pokenav_RibbonsSummaryMenu *menu)
 {
-    FreeAndDestroyMonPicSprite(menu->monSpriteId);
+    if (menu->monSpriteId < MAX_SPRITES)
+        FreeAndDestroyMonPicSprite(menu->monSpriteId);
+    menu->monSpriteId = 0xFFFF;
 }
 
 // x and y arguments are ignored
@@ -965,9 +967,12 @@ static u16 DrawRibbonsMonFrontPic(s32 x, s32 y)
 
     GetMonSpeciesPersonalityOtId(&species, &personality, &otId);
     spriteId = CreateMonPicSprite_HandleDeoxys(species, otId, personality, TRUE, MON_SPRITE_X_ON, MON_SPRITE_Y, 15, TAG_NONE);
-    gSprites[spriteId].oam.priority = 0;
-    if (spriteId != 0xFFFF)
+    // Only touch a real sprite. CreateMonPicSprite_HandleDeoxys returns 0xFFFF
+    // on failure and CreateSprite returns MAX_SPRITES when the sprite pool is
+    // full; indexing gSprites with either reads/writes out of bounds.
+    if (spriteId < MAX_SPRITES)
     {
+        gSprites[spriteId].oam.priority = 0;
         // Registered UI sprite owns HD rendering; avoid duplicate legacy slot-3.
         E621Mod_RegisterUiSprite(spriteId, species, TRUE);
         E621Mod_ClearUiSprite();
@@ -977,22 +982,27 @@ static u16 DrawRibbonsMonFrontPic(s32 x, s32 y)
 
 static void SlideMonSpriteOff(struct Pokenav_RibbonsSummaryMenu *menu)
 {
-    StartMonSpriteSlide(&gSprites[menu->monSpriteId], MON_SPRITE_X_ON, MON_SPRITE_X_OFF, 6);
+    if (menu->monSpriteId < MAX_SPRITES)
+        StartMonSpriteSlide(&gSprites[menu->monSpriteId], MON_SPRITE_X_ON, MON_SPRITE_X_OFF, 6);
 }
 
 static void SlideMonSpriteOn(struct Pokenav_RibbonsSummaryMenu *menu)
 {
     // Switch to new mon sprite
-    FreeAndDestroyMonPicSprite(menu->monSpriteId);
+    if (menu->monSpriteId < MAX_SPRITES)
+        FreeAndDestroyMonPicSprite(menu->monSpriteId);
     menu->monSpriteId = DrawRibbonsMonFrontPic(MON_SPRITE_X_OFF, MON_SPRITE_Y);
 
     // Slide on
-    StartMonSpriteSlide(&gSprites[menu->monSpriteId], MON_SPRITE_X_OFF, MON_SPRITE_X_ON, 6);
+    if (menu->monSpriteId < MAX_SPRITES)
+        StartMonSpriteSlide(&gSprites[menu->monSpriteId], MON_SPRITE_X_OFF, MON_SPRITE_X_ON, 6);
 }
 
 // Is Pokémon summary sprite still sliding off/on
 static bool32 IsMonSpriteAnimating(struct Pokenav_RibbonsSummaryMenu *menu)
 {
+    if (menu->monSpriteId >= MAX_SPRITES)
+        return FALSE;
     return (gSprites[menu->monSpriteId].callback != SpriteCallbackDummy);
 }
 
@@ -1003,7 +1013,10 @@ static bool32 IsMonSpriteAnimating(struct Pokenav_RibbonsSummaryMenu *menu)
 
 static void StartMonSpriteSlide(struct Sprite *sprite, s32 startX, s32 destX, s32 time)
 {
-    u32 delta = destX - startX;
+    // delta must be signed: destX < startX (slide-off) would otherwise wrap to
+    // a huge u32, overflowing sMoveIncr (s16) and sCurrX so spr->x explodes
+    // (vanilla hidden + HD drawn offscreen => no pokemon on the ribbon screen).
+    s32 delta = destX - startX;
 
     sprite->x = startX;
     sprite->sCurrX = startX << 4;

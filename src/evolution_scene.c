@@ -206,6 +206,38 @@ void BeginEvolutionScene(struct Pokemon *mon, u16 postEvoSpecies, bool8 canStopE
     SetMainCallback2(CB2_BeginEvolutionScene);
 }
 
+// DEBUG: trigger an evolution scene on demand to test the evolution screen.
+// postEvoSpecies == SPECIES_NONE (0) => pick the mon's natural evolution target,
+// falling back to a known evolving species for testing.
+void Debug_TriggerEvolution(u16 postEvoSpecies)
+{
+    struct Pokemon *mon = &gPlayerParty[0];
+    u16 currSpecies;
+    u16 targetSpecies;
+
+    if (GetMonData(mon, MON_DATA_SPECIES) == SPECIES_NONE)
+    {
+        CreateMon(mon, SPECIES_CHARMANDER, 5, 31, FALSE, 0, OT_ID_PLAYER_ID, 0);
+    }
+
+    currSpecies = GetMonData(mon, MON_DATA_SPECIES);
+    if (postEvoSpecies == SPECIES_NONE)
+    {
+        targetSpecies = GetEvolutionTargetSpecies(mon, EVO_MODE_NORMAL, ITEM_NONE);
+        if (targetSpecies == SPECIES_NONE || targetSpecies == currSpecies)
+            targetSpecies = SPECIES_CHARMELEON; // sensible fallback so the scene has something to show
+    }
+    else
+    {
+        targetSpecies = postEvoSpecies;
+    }
+
+    if (gCB2_AfterEvolution == NULL)
+        gCB2_AfterEvolution = CB2_ReturnToFieldContinueScriptPlayMapMusic;
+
+    BeginEvolutionScene(mon, targetSpecies, FALSE, 0);
+}
+
 void EvolutionScene(struct Pokemon *mon, u16 postEvoSpecies, bool8 canStopEvo, u8 partyId)
 {
     u8 name[POKEMON_NAME_BUFFER_SIZE];

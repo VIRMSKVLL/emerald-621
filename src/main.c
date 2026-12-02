@@ -200,10 +200,6 @@ static void InitMainCallbacks(void)
     gPokemonStoragePtr = &gPokemonStorage.block;
 }
 
-#ifdef REPRO_HYPERBEAM
-void ReproHyperBeam_Tick(void);
-#endif
-
 static void CallCallbacks(void)
 {
     if (gMain.callback1)
@@ -212,9 +208,6 @@ static void CallCallbacks(void)
     if (gMain.callback2)
         gMain.callback2();
 
-#ifdef REPRO_HYPERBEAM
-    ReproHyperBeam_Tick();
-#endif
 }
 
 void SetMainCallback2(MainCallback callback)

@@ -2,6 +2,7 @@
 #include "sprite.h"
 #include "main.h"
 #include "palette.h"
+#include "platform/e621_mod.h"
 
 #define MAX_SPRITE_COPY_REQUESTS 64
 
@@ -295,6 +296,9 @@ void ResetSpriteData(void)
 {
     ResetOamRange(0, 128);
     ResetAllSprites();
+    // gSprites are wiped/reused; drop any stale HD-sprite registrations so a
+    // registered slot can't point at a now-free or repurposed sprite id.
+    E621Mod_UnregisterAllUiSprites();
     ClearSpriteCopyRequests();
     ResetAffineAnimData();
     FreeSpriteTileRanges();

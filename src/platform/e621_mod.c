@@ -1147,7 +1147,8 @@ static void RestoreUiSlots(void)
 // stale registered slot points at a sprite id that no longer exists.
 void E621Mod_UnregisterAllUiSprites(void)
 {
-    SDL_LockMutex(sSpriteMutex);
+    if (sSpriteMutex)
+        SDL_LockMutex(sSpriteMutex);
     for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
     {
         sSlots[i].active = FALSE;
@@ -1175,7 +1176,8 @@ void E621Mod_UnregisterAllUiSprites(void)
         sSlots[3].pendingImg.data = NULL;
         sSlots[3].pendingImg.size = 0;
     }
-    SDL_UnlockMutex(sSpriteMutex);
+    if (sSpriteMutex)
+        SDL_UnlockMutex(sSpriteMutex);
     E621Mod_SetUiSpriteId(0xFFFF);
 }
 
