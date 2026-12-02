@@ -59,6 +59,7 @@ bool16 ResetAllPicSprites(void)
         sSpritePics[i] = sDummyPicData;
 
     sActiveMonSpriteId = 0xFFFF;
+    E621Mod_UnregisterAllUiSprites();
     return FALSE;
 }
 

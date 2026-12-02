@@ -33,6 +33,7 @@ void E621Mod_SetUiSpriteId(u16 spriteId);
 void E621Mod_ClearUiSprite(void);
 void E621Mod_RegisterUiSprite(u16 spriteId, s32 species, bool8 isFront);
 void E621Mod_UnregisterUiSprite(u16 spriteId);
+void E621Mod_UnregisterAllUiSprites(void);
 void E621Mod_OnTrainerSpriteDrawn(u8 battler);
 
 // Stat-up/down (and other mon-masked BG1) effects: capture + re-apply onto HD alpha

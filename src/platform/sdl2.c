@@ -385,8 +385,11 @@ int main(int argc, char **argv)
                     } else
 #endif
                     {
-                        VDraw(sdlTexture);
+                        // Upload freshly downloaded HD sprites BEFORE pre-draw
+                        // so PreDrawUiSlots sees slot->texture and RenderUiSlots
+                        // can draw it; otherwise the first frame is dropped.
                         E621Mod_Update();
+                        VDraw(sdlTexture);
                         if (sdlRenderer) SDL_RenderClear(sdlRenderer);
                         #if defined(NATIVE_LINUX) || defined(_WIN32)
                         u8 backgroundOption = Platform_GetBorderBackground();

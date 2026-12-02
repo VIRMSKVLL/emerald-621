@@ -4457,6 +4457,8 @@ bool16 HasAllMons(void)
 
 static void ResetOtherVideoRegisters(u16 regBits)
 {
+    // gSprites are about to be wiped/reused; drop stale HD registrations.
+    E621Mod_UnregisterAllUiSprites();
     if (!(regBits & DISPCNT_BG0_ON))
     {
         ClearGpuRegBits(0, DISPCNT_BG0_ON);

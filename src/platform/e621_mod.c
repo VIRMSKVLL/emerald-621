@@ -468,6 +468,12 @@ struct MonSpriteSlot {
     float uiScaleY;
     s16 uiDrawX;
     s16 uiDrawY;
+    // We hide vanilla sprites for HD drawing; remember prior state to restore
+    // after OAM is emitted so we never read back our own modifications.
+    bool8 uiRestore;
+    bool8 uiPrevInvisible;
+    u8 uiPrevAffineMode;
+    u8 uiPrevMatrixNum;
 };
 
 struct CachedMonTexture {
@@ -1039,6 +1045,13 @@ static void SuppressMonMaskWindowsForBattler(struct Sprite *battler, u8 battlerS
 
 // Pokedex / other explicitly registered UI sprites. Captures the sprite's
 // transform this frame, then hides the vanilla GBA sprite before rasterizing.
+//
+// IMPORTANT: we read `invisible` / `oam.affineMode` / `oam.matrixNum` BEFORE
+// mutating them, and we restore the originals in RestoreUiSlots() after OAM is
+// emitted. Without this, a frame reads back our own hiding from last frame
+// (invisible=TRUE, affineMode=ST_OAM_AFFINE_NORMAL, matrixNum=31 with a huge
+// 0x7FFF scale) and decides the sprite is not visible / is a ~0.01 affine
+// sprite, so HD art stops rendering. We never mutate `objMode`, `inUse`, or x/y.
 static void PreDrawUiSlots(void)
 {
     for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
@@ -1054,16 +1067,22 @@ static void PreDrawUiSlots(void)
         if (!spr->inUse)
             continue;
 
+        // Read fresh game state. We always restore our own hiding afterwards,
+        // so `spr` is not contaminated by our previous frame.
         bool8 visible = !spr->invisible;
+        u8 affineMode = spr->oam.affineMode;
+        u8 matrixNum = spr->oam.matrixNum;
+
         slot->uiDrawX = spr->x + spr->x2;
         slot->uiDrawY = spr->y + spr->y2;
-        slot->uiAffine = (spr->oam.affineMode != ST_OAM_AFFINE_OFF);
+        slot->uiAffine = (affineMode != ST_OAM_AFFINE_OFF);
         slot->uiScaleX = 1.0f;
         slot->uiScaleY = 1.0f;
 
-        if (slot->uiAffine && spr->oam.matrixNum < OAM_MATRIX_COUNT)
+        // Never treat OUR shrink-to-zero matrix (31) as a real affine scale.
+        if (slot->uiAffine && matrixNum < OAM_MATRIX_COUNT && matrixNum != 31)
         {
-            struct OamMatrix *mat = &gOamMatrices[spr->oam.matrixNum];
+            struct OamMatrix *mat = &gOamMatrices[matrixNum];
 
             // GBA OAM matrices are screen-to-texture matrices: a/d store the
             // inverse scale. HD drawing needs forward scale, so invert them.
@@ -1079,11 +1098,85 @@ static void PreDrawUiSlots(void)
             continue;
 
         sAnyHdSpriteDrawnThisFrame = TRUE;
+
+        // Save originals once, then hide the vanilla sprite. For affine sprites
+        // we keep affineMode/matrixNum intact and just hide; for non-affine we
+        // use the shrink-to-zero matrix-31 trick. We restore everything after
+        // BuildOamBuffer()/LoadOam().
+        if (!slot->uiRestore)
+        {
+            slot->uiPrevInvisible = spr->invisible;
+            slot->uiPrevAffineMode = spr->oam.affineMode;
+            slot->uiPrevMatrixNum = spr->oam.matrixNum;
+            slot->uiRestore = TRUE;
+        }
+
         if (slot->uiAffine)
+        {
             spr->invisible = TRUE;
+        }
         else
+        {
             HideVanillaGbaSpriteNonDestructive(spr);
+        }
     }
+}
+
+// Undo our own hiding after OAM has been emitted + loaded, so next frame reads
+// the game's real sprite state (and the vanilla sprite can render again if the
+// game wants it; we re-hide before DrawFrame each frame).
+static void RestoreUiSlots(void)
+{
+    for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
+    {
+        struct MonSpriteSlot *slot = &sSlots[i];
+        if (!slot->uiRestore)
+            continue;
+        if (slot->uiSpriteId < MAX_SPRITES && gSprites[slot->uiSpriteId].inUse)
+        {
+            struct Sprite *spr = &gSprites[slot->uiSpriteId];
+            spr->invisible = slot->uiPrevInvisible;
+            spr->oam.affineMode = slot->uiPrevAffineMode;
+            spr->oam.matrixNum = slot->uiPrevMatrixNum;
+        }
+        slot->uiRestore = FALSE;
+    }
+}
+
+// Exposed teardown: call when gSprites are reset / sprites freed in bulk so no
+// stale registered slot points at a sprite id that no longer exists.
+void E621Mod_UnregisterAllUiSprites(void)
+{
+    SDL_LockMutex(sSpriteMutex);
+    for (int i = UI_SLOT_BASE; i < TOTAL_SPRITE_SLOTS; i++)
+    {
+        sSlots[i].active = FALSE;
+        sSlots[i].texture = NULL;
+        sSlots[i].species = 0;
+        sSlots[i].seed = 0;
+        sSlots[i].uiWasVisible = FALSE;
+        sSlots[i].uiSpriteId = 0xFFFF;
+        sSlots[i].uiRestore = FALSE;
+        sSlots[i].pendingReady = FALSE;
+        if (sSlots[i].pendingImg.data)
+        {
+            free(sSlots[i].pendingImg.data);
+            sSlots[i].pendingImg.data = NULL;
+            sSlots[i].pendingImg.size = 0;
+        }
+    }
+    // clear legacy slot-3 too
+    sSlots[3].active = FALSE;
+    sSlots[3].texture = NULL;
+    sSlots[3].pendingReady = FALSE;
+    if (sSlots[3].pendingImg.data)
+    {
+        free(sSlots[3].pendingImg.data);
+        sSlots[3].pendingImg.data = NULL;
+        sSlots[3].pendingImg.size = 0;
+    }
+    SDL_UnlockMutex(sSpriteMutex);
+    E621Mod_SetUiSpriteId(0xFFFF);
 }
 
 static int GetBattleSafeBottomGba(void)
@@ -1254,6 +1347,9 @@ void E621Mod_PreDrawFrame(void)
         // vanilla sprites so HD-only sprites do not remain visible underneath.
         BuildOamBuffer();
         LoadOam();
+        // Restore sprite state after OAM is emitted so next frame reads the
+        // game's real invisible/affine/matrixNum, not our own hiding.
+        RestoreUiSlots();
     }
 }
 

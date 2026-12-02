@@ -11,6 +11,7 @@
 #include "strings.h"
 #include "text.h"
 #include "trainer_pokemon_sprites.h"
+#include "platform/e621_mod.h"
 #include "window.h"
 #include "constants/songs.h"
 
@@ -965,6 +966,12 @@ static u16 DrawRibbonsMonFrontPic(s32 x, s32 y)
     GetMonSpeciesPersonalityOtId(&species, &personality, &otId);
     spriteId = CreateMonPicSprite_HandleDeoxys(species, otId, personality, TRUE, MON_SPRITE_X_ON, MON_SPRITE_Y, 15, TAG_NONE);
     gSprites[spriteId].oam.priority = 0;
+    if (spriteId != 0xFFFF)
+    {
+        // Registered UI sprite owns HD rendering; avoid duplicate legacy slot-3.
+        E621Mod_RegisterUiSprite(spriteId, species, TRUE);
+        E621Mod_ClearUiSprite();
+    }
     return spriteId;
 }
 
