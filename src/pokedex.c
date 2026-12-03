@@ -324,7 +324,7 @@ static const struct OamData sOamData_ScrollBar =
     .matrixNum = 0,
     .size = SPRITE_SIZE(8x8),
     .tileNum = 0,
-    .priority = 1,
+    .priority = 0, // re-layered: was 1 (under bar); draw on top of bar/background
     .paletteNum = 0,
     .affineParam = 0
 };

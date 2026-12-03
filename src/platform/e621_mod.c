@@ -444,7 +444,7 @@ void E621Mod_RenderDynamicBorder(SDL_Renderer *renderer, const SDL_Rect *vp)
 #define MAX_UI_SPRITE_SLOTS 8
 #define UI_SLOT_BASE MAX_SPRITE_SLOTS
 #define TOTAL_SPRITE_SLOTS (MAX_SPRITE_SLOTS + MAX_UI_SPRITE_SLOTS)
-#define MAX_MEM_CACHE 64
+#define MAX_MEM_CACHE 96
 
 // Slot 0: Enemy Front, Slot 1: Player Back, Slot 2: Secondary/Double, Slot 3: Summary/UI Mon
 // Slots 4+: explicit UI sprites (Pokédex list/info/cry/size, etc.)
@@ -525,6 +525,18 @@ static u32 GetActiveMonSeed(s32 species, bool8 isFrontPic)
 }
 
 
+// Clear any slot references to a texture before destroying it, so a slot can
+// never hold a dangling pointer. (sSlots[].texture aliases sTexCache[].texture.)
+static void UnaliasTextureFromSlots(SDL_Texture *tex)
+{
+    if (!tex) return;
+    for (int i = 0; i < TOTAL_SPRITE_SLOTS; i++)
+    {
+        if (sSlots[i].texture == tex)
+            sSlots[i].texture = NULL;
+    }
+}
+
 static void StoreInMemCache(s32 species, u32 seed, SDL_Texture *tex, int w, int h)
 {
     if (!tex) return;
@@ -535,7 +547,11 @@ static void StoreInMemCache(s32 species, u32 seed, SDL_Texture *tex, int w, int 
         if (sTexCache[i].species == species && sTexCache[i].seed == seed)
         {
             if (sTexCache[i].texture && sTexCache[i].texture != tex)
-                SDL_DestroyTexture(sTexCache[i].texture);
+            {
+                SDL_Texture *old = sTexCache[i].texture;
+                UnaliasTextureFromSlots(old);
+                SDL_DestroyTexture(old);
+            }
             sTexCache[i].texture = tex;
             sTexCache[i].texW = w;
             sTexCache[i].texH = h;
@@ -554,7 +570,11 @@ static void StoreInMemCache(s32 species, u32 seed, SDL_Texture *tex, int w, int 
         }
     }
     if (sTexCache[target].texture != NULL)
-        SDL_DestroyTexture(sTexCache[target].texture);
+    {
+        SDL_Texture *old = sTexCache[target].texture;
+        UnaliasTextureFromSlots(old);
+        SDL_DestroyTexture(old);
+    }
     sTexCache[target].species = species;
     sTexCache[target].seed = seed;
     sTexCache[target].texture = tex;
